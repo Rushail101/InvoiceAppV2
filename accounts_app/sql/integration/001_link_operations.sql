@@ -223,8 +223,8 @@ DECLARE linked int; review int;
 BEGIN
   IF NOT accounts_erp.can_manage_links() THEN RAISE EXCEPTION 'Only the admin can do this' USING errcode = 'P0001'; END IF;
   UPDATE accounts_erp.integration_settings SET ops_business_id = biz, updated_at = now() WHERE id = 1;
-  UPDATE ops.brands SET name = name;          -- links sure matches (never creates parties on update)
-  UPDATE ops.employees SET name = name;
+  UPDATE ops.brands SET name = name WHERE true;     -- links sure matches (never creates parties on update). 'WHERE true': Supabase rejects UPDATEs without a WHERE from the app
+  UPDATE ops.employees SET name = name WHERE true;
   SELECT count(*) INTO linked FROM accounts_erp.parties WHERE business_id = biz AND brand_id IS NOT NULL;
   SELECT count(*) INTO review FROM ops.brands b
    WHERE NOT EXISTS (SELECT 1 FROM accounts_erp.parties p WHERE p.business_id = biz AND p.brand_id = b.id);
@@ -336,3 +336,276 @@ FROM accounts_erp.delivery_challans c WHERE c.ops_order_key IS NOT NULL;
 
 GRANT SELECT ON ops.order_billing, ops.order_documents TO anon, authenticated;
 GRANT USAGE ON SCHEMA accounts_erp TO anon, authenticated;
+
+-- ── 7. Proformas made from the operations app ────────────────────────────
+-- Same rules as Accounts → Production Orders → "Proforma for advance":
+-- one line per garment ("Name (STYLE) — S:40, M:60", or "— sample"), HSN
+-- guessed from the garment name, the order's GST rate, CGST+SGST when the
+-- client is in your state or IGST otherwise, total rounded to the rupee,
+-- next PI-<FY>/<nnn> number for the business, due date from the brand's
+-- payment terms. The proforma is a normal accounts document: edit, convert
+-- or record the advance in the accounts app as usual.
+
+-- Same keyword table as guessHSN() in the accounts app (first match wins).
+CREATE OR REPLACE FUNCTION accounts_erp.guess_hsn(p_text text) RETURNS text
+LANGUAGE sql IMMUTABLE AS $$
+  SELECT hsn FROM (VALUES
+    (1,  '6109', ARRAY['t-shirt','tshirt','tee','tees','singlet']),
+    (2,  '6110', ARRAY['hoodie','hoodies','sweatshirt','sweatshirts','pullover','jersey']),
+    (3,  '6103', ARRAY['jogger','joggers','track pant','trackpants','knitted trouser','pants']),
+    (4,  '6203', ARRAY['men jacket','mens jacket','men jeans','mens jeans']),
+    (5,  '6204', ARRAY['women jacket','womens jacket','women jeans','womens jeans','women dress','womens dress']),
+    (6,  '6201', ARRAY['jacket','jackets','overcoat','overcoats','coat','coats']),
+    (7,  '6203', ARRAY['jean','jeans','denim trouser','cargo pant','cargo pants','men trouser','mens trouser','men short','mens short']),
+    (8,  '6204', ARRAY['dress','dresses','skirt','skirts','women trouser','womens trouser','women short','womens short']),
+    (9,  '6105', ARRAY['polo','polos','knit shirt','knitted shirt']),
+    (10, '6205', ARRAY['shirt','shirts','overshirt','overshirts']),
+    (11, '6505', ARRAY['cap','caps','bucket hat','beanie']),
+    (12, '6115', ARRAY['sock','socks','hosiery']),
+    (13, '6217', ARRAY['belt','belts']),
+    (14, '4202', ARRAY['bag','bags','backpack','backpacks','tote bag','sling bag']),
+    (15, '6107', ARRAY['underwear','brief','briefs','boxer','boxers']),
+    (16, '5208', ARRAY['cotton fabric','woven fabric','cotton cloth']),
+    (17, '6006', ARRAY['knitted fabric','knit fabric','jersey fabric'])
+  ) t(ord, hsn, kws)
+  WHERE EXISTS (SELECT 1 FROM unnest(kws) k WHERE position(k IN lower(coalesce(p_text, ''))) > 0)
+  ORDER BY ord LIMIT 1
+$$;
+
+-- Who may make / print order documents from the operations app: the admin
+-- and floor managers, you (owner email), the Telegram bot, or anyone before the lockdown.
+CREATE OR REPLACE FUNCTION accounts_erp.can_bill_orders() RETURNS boolean
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path = accounts_erp, ops AS $$
+  SELECT coalesce(ops.ops_role() IN ('admin', 'manager'), false) OR ops.ops_is_owner() OR NOT ops.ops_locked()
+      OR coalesce(auth.role(), '') = 'service_role'   -- the Telegram bot (checks its own users)
+$$;
+
+-- ONE numbering rule for proformas, shared with the accounts app
+-- (nextInvNum in accounts_app/src/lib/constants.js does exactly the same):
+--   • style  = your main proforma series in Accounts ("PI/26-27/…" or "PI-26-27/…")
+--   • number = highest proforma number used this financial year + 1, never
+--              below 1001 (the series runs in the 1000s, like tax invoices)
+--   • counts proforma numbers, converted invoices' old proforma numbers, and
+--     PO numbers already given to operations orders, so nothing repeats
+CREATE OR REPLACE FUNCTION accounts_erp.pi_parts(t text) RETURNS text[]
+LANGUAGE sql IMMUTABLE AS $$
+  -- 'PI/26-27/1001' → {'PI/', '26-27', '/', '1001'}
+  SELECT regexp_match(upper(trim(coalesce(t, ''))), '^(PI[^0-9]*?)(\d{2}-\d{2})([/-])(\d+)$')
+$$;
+
+CREATE OR REPLACE FUNCTION accounts_erp.next_proforma_number() RETURNS text
+LANGUAGE plpgsql STABLE SECURITY DEFINER SET search_path = accounts_erp, ops AS $$
+DECLARE biz uuid; d date; fy text; top int; pre text := 'PI-'; sep text := '/'; style text[];
+BEGIN
+  IF NOT accounts_erp.can_bill_orders() THEN RAISE EXCEPTION 'Not allowed' USING errcode = 'P0001'; END IF;
+  SELECT ops_business_id INTO biz FROM accounts_erp.integration_settings WHERE id = 1;
+  d := (now() AT TIME ZONE 'Asia/Kolkata')::date;
+  fy := CASE WHEN extract(month FROM d) >= 4
+             THEN to_char(d, 'YY') || '-' || lpad(((extract(year FROM d)::int + 1) % 100)::text, 2, '0')
+             ELSE lpad(((extract(year FROM d)::int - 1) % 100)::text, 2, '0') || '-' || to_char(d, 'YY') END;
+  -- style: the proforma with the highest number in the newest year in Accounts
+  -- (so a stray low number like PI-26-27/110 doesn't change the style)
+  SELECT x INTO style FROM (
+    SELECT accounts_erp.pi_parts(invoice_number) x FROM accounts_erp.invoices WHERE business_id = biz AND type <> 'purchase'
+    UNION ALL SELECT accounts_erp.pi_parts(proforma_number) FROM accounts_erp.invoices WHERE business_id = biz AND type <> 'purchase'
+  ) s WHERE x IS NOT NULL ORDER BY x[2] DESC, (x[4])::int DESC LIMIT 1;
+  IF style IS NOT NULL THEN pre := style[1]; sep := style[3]; END IF;
+  -- number: highest used this FY anywhere (either style), at least 1000
+  SELECT max((x[4])::int) INTO top FROM (
+    SELECT accounts_erp.pi_parts(invoice_number) x FROM accounts_erp.invoices WHERE business_id = biz AND type <> 'purchase'
+    UNION ALL SELECT accounts_erp.pi_parts(proforma_number) FROM accounts_erp.invoices WHERE business_id = biz AND type <> 'purchase'
+    UNION ALL SELECT accounts_erp.pi_parts(po_number) FROM ops.products
+  ) n WHERE x IS NOT NULL AND x[2] = fy;
+  RETURN pre || fy || sep || (greatest(coalesce(top, 0), 1000) + 1)::text;
+END $$;
+
+CREATE OR REPLACE FUNCTION accounts_erp.create_order_proforma(p_order_key text) RETURNS json
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = accounts_erp, ops AS $$
+DECLARE
+  biz uuid; b accounts_erp.businesses; br ops.brands; pt accounts_erp.parties;
+  existing accounts_erp.invoices; inv_id uuid; num text; fy text; d date; seq int;
+  intra boolean; r record; qty numeric; rate numeric; gst numeric; label text; sizes text;
+  taxable numeric; tx numeric; sub numeric := 0; c_tot numeric := 0; s_tot numeric := 0; i_tot numeric := 0;
+  po text; n_lines int := 0;
+BEGIN
+  IF NOT accounts_erp.can_bill_orders() THEN RAISE EXCEPTION 'Only the admin or a floor manager can make proformas' USING errcode = 'P0001'; END IF;
+  SELECT ops_business_id INTO biz FROM accounts_erp.integration_settings WHERE id = 1;
+  IF biz IS NULL THEN RAISE EXCEPTION 'The accounts link isn''t set up yet: Accounts → Production Orders → One-time setup' USING errcode = 'P0001'; END IF;
+  SELECT * INTO b FROM accounts_erp.businesses WHERE id = biz;
+
+  -- the order's garments
+  IF NOT EXISTS (SELECT 1 FROM ops.products p WHERE accounts_erp.ops_order_key(p.brand_id, p.po_number, p.id) = p_order_key) THEN
+    RAISE EXCEPTION 'Order not found' USING errcode = 'P0001';
+  END IF;
+
+  SELECT * INTO br FROM ops.brands WHERE id = (SELECT brand_id FROM ops.products WHERE accounts_erp.ops_order_key(brand_id, po_number, id) = p_order_key LIMIT 1);
+  SELECT * INTO pt FROM accounts_erp.parties WHERE business_id = biz AND brand_id = br.id;
+  IF pt.id IS NULL THEN
+    RAISE EXCEPTION '% isn''t linked to a client in Accounts yet: link it in Accounts → Parties → Brand links', coalesce(br.name, 'This brand') USING errcode = 'P0001';
+  END IF;
+
+  -- already has one? hand that back instead of making a second
+  SELECT * INTO existing FROM accounts_erp.invoices
+   WHERE ops_order_key = p_order_key AND type = 'sale' AND status = 'proforma' ORDER BY created_at DESC LIMIT 1;
+  IF existing.id IS NOT NULL THEN
+    RETURN json_build_object('id', existing.id, 'number', existing.invoice_number, 'total', existing.total, 'existing', true);
+  END IF;
+  IF EXISTS (SELECT 1 FROM accounts_erp.invoices WHERE ops_order_key = p_order_key AND type = 'sale' AND status NOT IN ('cancelled', 'proforma')) THEN
+    RAISE EXCEPTION 'This order already has a tax invoice, so no proforma was made' USING errcode = 'P0001';
+  END IF;
+
+  -- number: the order's PO when it's a PI number not used yet (orders made
+  -- with the suggested PO), otherwise the next PI-<FY>/<nnn>.
+  d := (now() AT TIME ZONE 'Asia/Kolkata')::date;
+  PERFORM pg_advisory_xact_lock(hashtext('np-proforma-' || biz::text));
+  po := nullif(upper(trim(coalesce((SELECT po_number FROM ops.products WHERE accounts_erp.ops_order_key(brand_id, po_number, id) = p_order_key AND nullif(trim(po_number), '') IS NOT NULL LIMIT 1), ''))), '');
+  -- the PO is used only when it's a PI number in the main series (1001+),
+  -- not taken by another document in either style (PI/… or PI-…)
+  IF accounts_erp.pi_parts(po) IS NOT NULL AND (accounts_erp.pi_parts(po))[4]::int > 1000 AND NOT EXISTS (
+       SELECT 1 FROM accounts_erp.invoices i WHERE i.business_id = biz AND i.type <> 'purchase'
+         AND ((accounts_erp.pi_parts(i.invoice_number))[2:4] = (accounts_erp.pi_parts(po))[2:4]
+           OR (accounts_erp.pi_parts(i.proforma_number))[2:4] = (accounts_erp.pi_parts(po))[2:4])) THEN
+    num := po;
+  ELSE
+    num := accounts_erp.next_proforma_number();
+  END IF;
+
+  -- CGST+SGST inside your state, IGST otherwise (same test as the accounts app)
+  intra := b.state IS NOT NULL AND pt.state IS NOT NULL
+       AND regexp_replace(regexp_replace(lower(b.state), '\s+', '', 'g'), '\(.*\)', '')
+         = regexp_replace(regexp_replace(lower(pt.state), '\s+', '', 'g'), '\(.*\)', '');
+  INSERT INTO accounts_erp.invoices (business_id, party_id, invoice_number, type, status, issue_date, due_date, notes,
+                                     discount_percent, discount_amount, subtotal, cgst_amount, sgst_amount, igst_amount, tax_amount, total,
+                                     is_interstate, ops_order_key, po_number)
+  VALUES (biz, pt.id, num, 'sale', 'proforma', d,
+          CASE WHEN coalesce(br.payment_terms_days, 0) > 0 THEN d + br.payment_terms_days END,
+          CASE WHEN po IS NOT NULL AND po <> num THEN 'Against PO ' || po ELSE '' END,
+          0, 0, 0, 0, 0, 0, 0, 0, NOT intra, p_order_key, po)
+  RETURNING id INTO inv_id;
+
+  FOR r IN SELECT * FROM ops.products WHERE accounts_erp.ops_order_key(brand_id, po_number, id) = p_order_key ORDER BY created_at, id LOOP
+    IF r.status = 'sampling' THEN
+      qty := 1; sizes := 'sample';
+    ELSE
+      SELECT coalesce(sum(quantity), 0) INTO qty FROM ops.product_sizes WHERE product_id = r.id;
+      SELECT string_agg(lbl || ':' || q, ', ' ORDER BY (lbl = 'Mixed'), first) INTO sizes FROM (
+        SELECT CASE WHEN upper(coalesce(size_label, 'MIXED')) = 'MIXED' THEN 'Mixed' ELSE size_label END lbl, sum(quantity) q, min(created_at) first
+        FROM ops.product_sizes WHERE product_id = r.id GROUP BY 1 HAVING sum(quantity) > 0) s;
+      IF sizes LIKE 'Mixed:%' AND position(',' IN sizes) = 0 THEN sizes := ''; END IF;   -- sizes not decided yet: just the quantity
+    END IF;
+    CONTINUE WHEN qty <= 0;
+    rate := coalesce(r.price_per_piece, 0);
+    gst := coalesce(r.gst_rate, 5);
+    label := r.name || CASE WHEN nullif(r.style_code, '') IS NOT NULL THEN ' (' || r.style_code || ')' ELSE '' END
+                    || CASE WHEN coalesce(sizes, '') <> '' THEN ' — ' || sizes ELSE '' END;
+    taxable := round(qty * rate, 2);
+    tx := round(taxable * gst / 100, 2);
+    INSERT INTO accounts_erp.invoice_items (invoice_id, description, hsn_code, quantity, unit_price, discount_percent, tax_percent,
+                                            taxable_amount, cgst_amount, sgst_amount, igst_amount, amount, ops_product_id)
+    VALUES (inv_id, label, accounts_erp.guess_hsn(r.name), qty, rate, 0, gst, taxable,
+            CASE WHEN intra THEN round(tx / 2, 2) ELSE 0 END, CASE WHEN intra THEN tx - round(tx / 2, 2) ELSE 0 END,
+            CASE WHEN intra THEN 0 ELSE tx END, taxable + tx, r.id);
+    sub := sub + taxable;
+    IF intra THEN c_tot := c_tot + round(tx / 2, 2); s_tot := s_tot + tx - round(tx / 2, 2); ELSE i_tot := i_tot + tx; END IF;
+    n_lines := n_lines + 1;
+  END LOOP;
+  IF n_lines = 0 THEN RAISE EXCEPTION 'This order has no quantities yet, so there is nothing to put on a proforma' USING errcode = 'P0001'; END IF;
+
+  UPDATE accounts_erp.invoices SET subtotal = sub, cgst_amount = c_tot, sgst_amount = s_tot, igst_amount = i_tot,
+         tax_amount = c_tot + s_tot + i_tot, total = round(sub + c_tot + s_tot + i_tot)
+   WHERE id = inv_id;
+  RETURN json_build_object('id', inv_id, 'number', num, 'total', round(sub + c_tot + s_tot + i_tot), 'existing', false,
+                           'missing_rates', EXISTS (SELECT 1 FROM ops.products WHERE accounts_erp.ops_order_key(brand_id, po_number, id) = p_order_key AND coalesce(price_per_piece, 0) = 0));
+END $$;
+
+-- Everything needed to print an order's proforma / invoice in the same
+-- format as the accounts app. Staff, you, or the brand's own portal login.
+CREATE OR REPLACE FUNCTION accounts_erp.order_document_print(p_invoice uuid) RETURNS json
+LANGUAGE plpgsql STABLE SECURITY DEFINER SET search_path = accounts_erp, ops AS $$
+DECLARE inv accounts_erp.invoices;
+BEGIN
+  SELECT * INTO inv FROM accounts_erp.invoices WHERE id = p_invoice AND ops_order_key IS NOT NULL AND type = 'sale';
+  IF inv.id IS NULL THEN RAISE EXCEPTION 'Document not found' USING errcode = 'P0001'; END IF;
+  IF NOT (accounts_erp.can_bill_orders()
+          OR (ops.ops_role() = 'client' AND EXISTS (SELECT 1 FROM ops.products p WHERE p.brand_id = ops.ops_brand()
+                AND accounts_erp.ops_order_key(p.brand_id, p.po_number, p.id) = inv.ops_order_key))) THEN
+    RAISE EXCEPTION 'Not allowed' USING errcode = 'P0001';
+  END IF;
+  RETURN json_build_object(
+    'invoice',  to_jsonb(inv),
+    'items',    coalesce((SELECT jsonb_agg(to_jsonb(it)) FROM accounts_erp.invoice_items it WHERE it.invoice_id = inv.id), '[]'::jsonb),
+    'party',    (SELECT to_jsonb(p) FROM accounts_erp.parties p WHERE p.id = inv.party_id),
+    'business', (SELECT to_jsonb(b) - 'tally_ledger_map' FROM accounts_erp.businesses b WHERE b.id = inv.business_id),
+    'payments', coalesce((SELECT jsonb_agg(to_jsonb(pm) ORDER BY pm.payment_date) FROM accounts_erp.payments pm WHERE pm.invoice_id = inv.id), '[]'::jsonb));
+END $$;
+
+GRANT EXECUTE ON FUNCTION accounts_erp.guess_hsn(text), accounts_erp.can_bill_orders(), accounts_erp.next_proforma_number(), accounts_erp.pi_parts(text),
+  accounts_erp.create_order_proforma(text), accounts_erp.order_document_print(uuid) TO anon, authenticated;
+
+-- ── 8. Deleting orders from the operations app (admin only) ──────────────
+-- Deletes garments with their sizes, photos, work logs, dispatches and samples.
+-- Safety with Accounts:
+--   • a tax invoice or delivery challan for the order → refused (cancel it in Accounts first)
+--   • a proforma with an advance recorded → refused (handle the advance in Accounts first)
+--   • a proforma without payments → only with p_cancel_proformas = true; it is
+--     marked cancelled (number kept), exactly like Cancel in the accounts app.
+-- When only some garments of a PO are deleted, the order's documents stay as they are.
+CREATE OR REPLACE FUNCTION ops.ops_delete_order(p_product_ids uuid[], p_cancel_proformas boolean DEFAULT false) RETURNS json
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = ops, accounts_erp AS $$
+DECLARE keys text[]; whole text[]; k text; blocked text; pfs text[]; paid text; n int;
+BEGIN
+  IF NOT (coalesce(ops.ops_role() = 'admin', false) OR ops.ops_is_owner()) THEN
+    RAISE EXCEPTION 'Only the admin can delete orders' USING errcode = 'P0001';
+  END IF;
+  SELECT array_agg(DISTINCT accounts_erp.ops_order_key(brand_id, po_number, id)) INTO keys FROM ops.products WHERE id = ANY(p_product_ids);
+  IF keys IS NULL THEN RAISE EXCEPTION 'Order not found' USING errcode = 'P0001'; END IF;
+  -- orders that disappear completely
+  SELECT coalesce(array_agg(kk), '{}') INTO whole FROM unnest(keys) kk
+   WHERE NOT EXISTS (SELECT 1 FROM ops.products p WHERE accounts_erp.ops_order_key(p.brand_id, p.po_number, p.id) = kk AND NOT (p.id = ANY(p_product_ids)));
+
+  SELECT string_agg(invoice_number, ', ') INTO blocked FROM accounts_erp.invoices
+   WHERE type = 'sale' AND status NOT IN ('proforma', 'cancelled', 'draft')
+     AND (ops_order_key = ANY(whole) OR id IN (SELECT invoice_id FROM accounts_erp.invoice_items WHERE ops_product_id = ANY(p_product_ids)));
+  IF blocked IS NOT NULL THEN
+    RAISE EXCEPTION 'This order has tax invoice % in Accounts. Cancel or delete the invoice there first.', blocked USING errcode = 'P0001';
+  END IF;
+  SELECT string_agg(challan_number, ', ') INTO blocked FROM accounts_erp.delivery_challans
+   WHERE status <> 'cancelled' AND ops_order_key = ANY(whole);
+  IF blocked IS NOT NULL THEN
+    RAISE EXCEPTION 'This order has delivery challan % in Accounts. Cancel it there first.', blocked USING errcode = 'P0001';
+  END IF;
+
+  SELECT array_agg(invoice_number ORDER BY invoice_number) INTO pfs FROM accounts_erp.invoices
+   WHERE type = 'sale' AND status = 'proforma' AND ops_order_key = ANY(whole);
+  IF pfs IS NOT NULL THEN
+    SELECT string_agg(DISTINCT i.invoice_number, ', ') INTO paid FROM accounts_erp.invoices i JOIN accounts_erp.payments pm ON pm.invoice_id = i.id
+     WHERE i.type = 'sale' AND i.status = 'proforma' AND i.ops_order_key = ANY(whole);
+    IF paid IS NOT NULL THEN
+      RAISE EXCEPTION 'An advance is recorded on proforma %. Move or delete that payment in Accounts first.', paid USING errcode = 'P0001';
+    END IF;
+    IF NOT p_cancel_proformas THEN
+      RETURN json_build_object('needs_confirm', true, 'proformas', pfs);
+    END IF;
+    UPDATE accounts_erp.invoices SET status = 'cancelled'
+     WHERE type = 'sale' AND status = 'proforma' AND ops_order_key = ANY(whole);
+  END IF;
+
+  DELETE FROM ops.products WHERE id = ANY(p_product_ids);
+  GET DIAGNOSTICS n = ROW_COUNT;
+  RETURN json_build_object('deleted', n, 'cancelled', coalesce(pfs, '{}'), 'partial', cardinality(whole) < cardinality(keys));
+END $$;
+GRANT EXECUTE ON FUNCTION ops.ops_delete_order(uuid[], boolean) TO anon, authenticated;
+
+-- ── 9. One business: link Needle Point automatically ─────────────────────
+-- The accounts app runs a single business. If the link isn't set yet, use the
+-- business called Needle Point (or the only/first one) and link brands + team.
+DO $$ DECLARE biz uuid; BEGIN
+  IF (SELECT ops_business_id FROM accounts_erp.integration_settings WHERE id = 1) IS NULL THEN
+    SELECT id INTO biz FROM accounts_erp.businesses ORDER BY (name ~* 'needle\s*point') DESC, created_at, id LIMIT 1;
+    IF biz IS NOT NULL THEN
+      UPDATE accounts_erp.integration_settings SET ops_business_id = biz, updated_at = now() WHERE id = 1;
+      UPDATE ops.brands SET name = name WHERE true;        -- links sure matches
+      UPDATE ops.employees SET name = name WHERE true;     -- team → employee parties
+    END IF;
+  END IF;
+END $$;

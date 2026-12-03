@@ -6,7 +6,7 @@ The two apps share data by living in **one Supabase project**: this one (your in
 
 1. Run `ops_install.sql` (operations app) here and add `ops` to Exposed schemas.
 2. Copy the operations data and photos with `move-data.mjs`, then run the install again.
-3. Run `accounts_app/sql/integration/001_link_operations.sql` here.
+3. Run `accounts_app/sql/INVOICE_ERP_COMPLETE.sql` here (all accounts updates + the link, one file).
 4. Point the operations app at this project and deploy both apps.
 5. **Accounts → Production Orders → One-time setup**, then match brands to parties.
 
