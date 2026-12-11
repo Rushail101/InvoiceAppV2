@@ -405,7 +405,8 @@ export function ExpensesView({ expenses, businesses, parties, activeBiz, reload,
     const q = search.toLowerCase();
     const payee = parties.find(p => p.id === e.vendor_id)?.name || '';
     return (!month || (e.expense_date || '').startsWith(month))
-      && (!q || e.category.toLowerCase().includes(q) || (e.description || '').toLowerCase().includes(q) || payee.toLowerCase().includes(q));
+      && (!q || e.category.toLowerCase().includes(q) || (e.description || '').toLowerCase().includes(q) || payee.toLowerCase().includes(q)
+        || (e.payee || '').toLowerCase().includes(q) || (e.logged_by || '').toLowerCase().includes(q));
   });
   const filteredTotal = filtered.reduce((s, e) => s + Number(e.amount || 0), 0);
 
@@ -420,7 +421,7 @@ export function ExpensesView({ expenses, businesses, parties, activeBiz, reload,
   }
   async function del(e) {
     if (!confirm(`Delete this ${e.category} expense of ${fmt(e.amount)}? Its journal entry is removed too.`)) return;
-    try { await deleteExpense(e.id, e.attachment_path); toast('Expense deleted', 'success'); }
+    try { await deleteExpense(e.id, e.attachment_path, e.bill_path); toast('Expense deleted', 'success'); }
     catch (err) { toast(err.message, 'error'); }
     reload();
   }
@@ -461,15 +462,18 @@ export function ExpensesView({ expenses, businesses, parties, activeBiz, reload,
               <tr key={e.id}>
                 <td className="mono" style={{ fontSize: 11 }}>{fmtDate(e.expense_date)}</td>
                 <td style={{ fontSize: 12 }}>{e.category}</td>
-                <td style={{ fontSize: 11, color: 'var(--text2)' }}>{e.description || '—'}</td>
-                <td style={{ fontSize: 12 }}>{parties.find(p => p.id === e.vendor_id)?.name || '—'}</td>
+                <td style={{ fontSize: 11, color: 'var(--text2)' }}>
+                  {e.description || '—'}
+                  {e.source === 'telegram' && <div style={{ fontSize: 10, color: 'var(--text4)' }} title="Logged from the Telegram bot">📲 {e.logged_by || 'Telegram'}</div>}
+                </td>
+                <td style={{ fontSize: 12 }}>{parties.find(p => p.id === e.vendor_id)?.name || e.payee || '—'}</td>
                 <td className="mono" style={{ fontSize: 10, color: 'var(--text3)' }}>{e.method}</td>
                 <td className="mono" style={{ fontSize: 10, color: 'var(--text3)' }}>{e.reference || '—'}</td>
                 <td className="r mono" style={{ color: 'var(--red)' }}>{fmt(e.amount)}</td>
                 <td style={{ textAlign: 'center' }}>
-                  {e.attachment_path
-                    ? <button className="btn btn-ghost btn-sm" onClick={() => viewAttachment(e.attachment_path)} title={e.attachment_name || 'View attachment'}>📎</button>
-                    : <span style={{ fontSize: 10, color: 'var(--text4)' }}>—</span>}
+                  {e.attachment_path && <button className="btn btn-ghost btn-sm" onClick={() => viewAttachment(e.attachment_path)} title={e.source === 'telegram' ? 'Payment screenshot' : (e.attachment_name || 'View attachment')}>📎</button>}
+                  {e.bill_path && <button className="btn btn-ghost btn-sm" onClick={() => viewAttachment(e.bill_path)} title={e.bill_name || 'Bill'}>🧾</button>}
+                  {!e.attachment_path && !e.bill_path && <span style={{ fontSize: 10, color: 'var(--text4)' }}>—</span>}
                 </td>
                 <td style={{ textAlign: 'center' }}>
                   {tallyResults[e.id]

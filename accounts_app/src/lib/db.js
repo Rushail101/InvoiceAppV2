@@ -647,10 +647,12 @@ export async function saveExpense(data) {
   const { error } = await supabase.from('expenses').insert({ ...data, vendor_id: data.vendor_id || null });
   if (error) throw error;
 }
-export async function deleteExpense(id, attachmentPath) {
+export async function deleteExpense(id, attachmentPath, billPath) {
   await deleteJournalsFor('expense', id);
   must(await supabase.from('expenses').delete().eq('id', id), 'Expense delete');
-  if (attachmentPath) { try { await deleteExpenseAttachment(attachmentPath); } catch (_) { /* file cleanup is best-effort */ } }
+  for (const p of [attachmentPath, billPath].filter(Boolean)) {
+    try { await deleteExpenseAttachment(p); } catch (_) { /* file cleanup is best-effort */ }
+  }
 }
 
 // Upload a bill/receipt file for an expense. Path is namespaced by business
