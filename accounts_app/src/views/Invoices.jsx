@@ -658,6 +658,11 @@ export function InvoicesView({ invoices, businesses, parties, activeBiz, reload,
     && (purchaseMode ? i.type === 'purchase'
       : i.type !== 'purchase' && (isProforma ? i.status === 'proforma' : i.status !== 'proforma'));
   const scoped = invoices.filter(inScope);
+  // Defined before the filter below uses them (they were defined after it, which crashed
+  // the Outstanding and Overdue buttons). Purchase bills are booked when recorded, so a
+  // 'draft' bill still counts; sales drafts don't.
+  const isLive = i => i.status !== 'cancelled' && (purchaseMode || i.status !== 'draft');
+  const lateOf = i => isOverdue(purchaseMode && i.status === 'draft' ? { ...i, status: 'sent' } : i, dueOf(i));
   const filtered = scoped.filter(i => {
     const stMatch = !sf ? true : sf === 'overdue' ? lateOf(i) : sf === 'unpaid' ? dueOf(i) > 0.01 && isLive(i) : i.status === sf;
     const s = search.trim().toLowerCase();
@@ -667,9 +672,6 @@ export function InvoicesView({ invoices, businesses, parties, activeBiz, reload,
   }).sort((a, b) => (b.issue_date || '').localeCompare(a.issue_date || '') || (b.invoice_number || '').localeCompare(a.invoice_number || '', undefined, { numeric: true }));
 
   // Headline numbers for whatever is in scope (ignores the search box on purpose).
-  // Purchase bills are booked when recorded, so a 'draft' bill still counts; sales drafts don't.
-  const isLive = i => i.status !== 'cancelled' && (purchaseMode || i.status !== 'draft');
-  const lateOf = i => isOverdue(purchaseMode && i.status === 'draft' ? { ...i, status: 'sent' } : i, dueOf(i));
   const live = scoped.filter(isLive);
   const summary = {
     count: live.length,
