@@ -659,7 +659,7 @@ function Dashboard({ invoices, expenses, payments, businesses, parties, creditNo
 const VIEW_NEEDS = {
   expenses: ['journal'], payments: ['journal'],
   bank: ['bankTxns', 'bankLinks', 'journal'],
-  journal: ['journal'], analysis: ['journal'], ledger: ['journal'], trial: ['journal'], accounts: ['journal'],
+  journal: ['journal', 'bankTxns'], analysis: ['journal'], ledger: ['journal'], trial: ['journal'], accounts: ['journal'],
   balance: ['journal'], pl: ['journal'],
   cashflow: ['journal', 'bankTxns'], reconcile: ['journal', 'bankTxns'],
   jhealth: ['journal', 'bankTxns', 'bankLinks', 'reviewedDoubles'],
@@ -1023,7 +1023,8 @@ export default function App() {
             {!loading && view === 'accounts' && <ChartOfAccountsView accounts={accounts} journalLines={journalLines} {...cp} />}
             {!loading && view === 'journal' && (
               <JournalView journalEntries={journalEntries} journalLines={journalLines} accounts={accounts}
-                expenses={expenses} payments={payments} {...cp} />
+                expenses={expenses} payments={payments} invoices={invoices}
+                bankTransactions={bankTransactions} bankAccounts={bankAccounts} {...cp} />
             )}
             {!loading && view === 'analysis' && (
               <AnalysisView journalEntries={journalEntries} journalLines={journalLines} accounts={accounts}
