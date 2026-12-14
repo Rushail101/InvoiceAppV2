@@ -955,3 +955,14 @@ END $$;
 GRANT EXECUTE ON FUNCTION accounts_erp.bank_ledger_ids(uuid), accounts_erp.bank_move(uuid, uuid), accounts_erp.is_reversed(uuid), accounts_erp.entry_has_bank_row(uuid),
   accounts_erp.link_bank_txn(uuid, uuid), accounts_erp.match_bank_txn(uuid), accounts_erp.absorb_bank_import(uuid)
   TO anon, authenticated, service_role;
+
+-- ── 12. Journal Health: pairs marked "Not a double" ──────────────────────
+CREATE TABLE IF NOT EXISTS accounts_erp.reviewed_doubles (
+  id         uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  journal_a  uuid NOT NULL REFERENCES accounts_erp.journal_entries(id) ON DELETE CASCADE,
+  journal_b  uuid NOT NULL REFERENCES accounts_erp.journal_entries(id) ON DELETE CASCADE,
+  note       text,
+  created_at timestamptz DEFAULT now(),
+  UNIQUE (journal_a, journal_b)
+);
+GRANT ALL ON accounts_erp.reviewed_doubles TO anon, authenticated, service_role;

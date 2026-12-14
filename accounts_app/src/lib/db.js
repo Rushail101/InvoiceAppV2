@@ -1,5 +1,6 @@
 // db.js — all Supabase queries in one place
 import { classifyBankTransaction } from './automation.js';
+import { invoiceDue } from './constants.js';
 
 export let supabase = null;
 
@@ -116,6 +117,15 @@ const HEAVY_LOADERS = {
       if (/does not exist|schema cache|could not find the table|relation/i.test(msg)) {
         return { bankLinks: [], bankLinksReady: false, bankLinksError: msg };
       }
+      throw e;
+    }
+  },
+  // reviewed_doubles comes from sql/migrations/007_reviewed_doubles.sql (optional, like bankLinks).
+  reviewedDoubles: async () => {
+    try {
+      return { reviewedDoubles: await fetchAll('reviewed_doubles'), reviewedDoublesReady: true };
+    } catch (e) {
+      if (/does not exist|schema cache|could not find the table|relation/i.test(e?.message || String(e))) return { reviewedDoubles: [], reviewedDoublesReady: false };
       throw e;
     }
   },
@@ -493,6 +503,26 @@ export async function absorbBankImport(journalId) {
   const { data, error } = await supabase.rpc('absorb_bank_import', { p_journal_id: journalId });
   if (error) { if (missingFn(error)) noDoubleReady = false; else console.warn('absorb_bank_import', error); return null; }
   return data || null;
+}
+
+// Journal Health "Same payment entered twice?": you checked a pair and both are real.
+export async function markNotDouble(journalA, journalB, note = null) {
+  const [a, b] = [journalA, journalB].sort();
+  const { error } = await supabase.from('reviewed_doubles').upsert({ journal_a: a, journal_b: b, note }, { onConflict: 'journal_a,journal_b' });
+  if (error) throw new Error(/does not exist|schema cache|could not find/i.test(error.message)
+    ? 'Run sql/migrations/007_reviewed_doubles.sql in Supabase first.' : error.message);
+}
+
+// Delete a payment and put its invoice's status right again (same rule as the Payments screen).
+export async function deletePaymentAndRecalc(payment, invoices, payments) {
+  await deletePayment(payment.id);
+  const inv = invoices.find(i => i.id === payment.invoice_id);
+  if (inv && !['proforma', 'cancelled', 'draft'].includes(inv.status)) {
+    const remaining = payments.filter(p => p.id !== payment.id && p.invoice_id === inv.id);
+    const due = invoiceDue(inv, remaining);
+    const status = remaining.length === 0 ? 'sent' : due <= 0.01 ? 'paid' : 'partially_paid';
+    if (status !== inv.status) await updateInvoiceStatus(inv.id, status);
+  }
 }
 
 // Journal Health "Fix": keep your entry, remove the bank import's copy, link the bank row.

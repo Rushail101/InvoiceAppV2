@@ -662,7 +662,7 @@ const VIEW_NEEDS = {
   journal: ['journal'], analysis: ['journal'], ledger: ['journal'], trial: ['journal'], accounts: ['journal'],
   balance: ['journal'], pl: ['journal'],
   cashflow: ['journal', 'bankTxns'], reconcile: ['journal', 'bankTxns'],
-  jhealth: ['journal', 'bankTxns', 'bankLinks'],
+  jhealth: ['journal', 'bankTxns', 'bankLinks', 'reviewedDoubles'],
   gstr1: ['invoiceItems'],
 };
 
@@ -767,7 +767,7 @@ export default function App() {
     businesses: [], invoices: [], parties: [], expenses: [],
     payments: [], accounts: [], journalEntries: [], journalLines: [],
     creditNotes: [], debitNotes: [], bankAccounts: [], bankTransactions: [], items: [], challans: [],
-    invoiceItems: [], bankLinks: [], bankLinksReady: true, bankLinksError: '',
+    invoiceItems: [], bankLinks: [], bankLinksReady: true, bankLinksError: '', reviewedDoubles: [], reviewedDoublesReady: true,
   });
   const [coreLoading, setCoreLoading] = useState(false);   // first load only — blanks the screen
   const [refreshing, setRefreshing] = useState(false);     // later reloads — screen stays up
@@ -876,7 +876,7 @@ export default function App() {
   const hiddenBusinesses = home ? data.businesses.length - 1 : 0;
   const { businesses, invoices, parties, expenses, payments,
     accounts, journalEntries, journalLines, creditNotes, debitNotes,
-    bankAccounts, bankTransactions, items, challans, invoiceItems, bankLinks, bankLinksReady, bankLinksError } = scopeToBusiness(data, home);
+    bankAccounts, bankTransactions, items, challans, invoiceItems, bankLinks, bankLinksReady, bankLinksError, reviewedDoubles, reviewedDoublesReady } = scopeToBusiness(data, home);
 
   // true while the first load runs, or while this screen's big tables are still being fetched
   const loading = (dbConfigured && !coreReady) || coreLoading || !viewNeeds.every(g => heavyReady[g]);
@@ -1072,7 +1072,8 @@ export default function App() {
               <JournalHealthView
                 expenses={expenses} payments={payments} bankTransactions={bankTransactions}
                 journalEntries={journalEntries} journalLines={journalLines} invoices={invoices} accounts={accounts}
-                bankAccounts={bankAccounts} bankLinks={bankLinks} {...cp} />
+                bankAccounts={bankAccounts} bankLinks={bankLinks} parties={parties}
+                reviewedDoubles={reviewedDoubles} reviewedDoublesReady={reviewedDoublesReady} {...cp} />
             )}
             {!loading && view === 'gstr3b' && <GSTR3BView activeBiz={activeBiz} businesses={businesses} invoices={invoices} creditNotes={creditNotes} reload={reload} />}
             {!loading && view === 'audit' && <AuditTrailView activeBiz={activeBiz} />}

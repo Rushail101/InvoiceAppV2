@@ -63,7 +63,10 @@ function groupLines(journalLines) {
 //           → fix = delete the bank-import entry and link the bank row to your entry
 //   review: two of your own entries (JV / expense / payment) for the same bank movement on
 //           the same day — could be a real double or two genuine payments; you decide.
-export function findBookedTwice({ journalEntries, journalLines, accounts, bankTransactions = [], bankLinks = [], bizId = null }) {
+// Key for a pair of entries, the same whichever order they come in (used for "not a double").
+export const pairKey = (a, b) => [a, b].sort().join('|');
+
+export function findBookedTwice({ journalEntries, journalLines, accounts, bankTransactions = [], bankLinks = [], bizId = null, reviewed = new Set() }) {
   const linesBy = groupLines(journalLines);
   const rev = reversedIds(journalEntries);
   // entries already tied to a bank row: linked to one, or a payment linked in Bank Receipts
@@ -95,7 +98,7 @@ export function findBookedTwice({ journalEntries, journalLines, accounts, bankTr
     for (const a of ownAll) for (const b of ownAll) {
       if (a.id >= b.id || a.entry_date !== b.entry_date || Math.abs(a.move - b.move) >= 0.01) continue;
       const k = [a.id, b.id].join('|');
-      if (seen.has(k)) continue;
+      if (seen.has(k) || reviewed.has(pairKey(a.id, b.id))) continue;
       seen.add(k);
       out.review.push({ a, b, amount: Math.abs(a.move) });
     }
@@ -103,4 +106,23 @@ export function findBookedTwice({ journalEntries, journalLines, accounts, bankTr
   out.twice.sort((x, y) => String(y.bankEntry.entry_date).localeCompare(String(x.bankEntry.entry_date)));
   out.review.sort((x, y) => String(y.a.entry_date).localeCompare(String(x.a.entry_date)));
   return out;
+}
+
+// Evidence for one "entered twice?" pair, so you can decide without digging:
+// how many rows the bank statement has for that money, and whether the two
+// records carry the same or different references (UTR).
+//   bankRows: this business's bank transactions; refA/refB: the records' own references
+export function doubleHint({ date, move, bankRows, refA, refB, linkedA, linkedB }) {
+  const dir = move > 0 ? 'credit' : 'debit';
+  const amt = Math.abs(move);
+  const near = bankRows.filter(t => days(t.txn_date, date) <= 3);
+  const same = near.filter(t => t.type === dir && Math.abs(Number(t.amount) - amt) < 0.01 && days(t.txn_date, date) <= 1);
+  const norm = r => String(r || '').replace(/\s+/g, '').toUpperCase();
+  const ra = norm(refA), rb = norm(refB);
+  if (ra && rb && ra === rb) return { verdict: 'double', text: 'Same reference on both: almost certainly entered twice', bank: same.length };
+  if (linkedA && linkedB) return { verdict: 'real', text: 'Each is linked to its own bank row: both real', bank: same.length };
+  if (same.length >= 2) return { verdict: 'real', text: `Bank statement has ${same.length} of these: probably both real`, bank: same.length };
+  if (same.length === 1) return { verdict: 'double', text: 'Bank statement has only 1 of these: probably entered twice', bank: 1 };
+  if (ra && rb) return { verdict: 'unsure', text: 'Different references: probably two payments (not in the bank statement)', bank: 0 };
+  return { verdict: 'unsure', text: near.length ? 'Not in the bank statement: check your records' : 'No bank statement imported for these dates', bank: 0 };
 }

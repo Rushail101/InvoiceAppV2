@@ -13,8 +13,8 @@
 import { useState, useMemo } from 'react';
 import { fmt, fmtDate } from '../lib/constants.js';
 import { EmptyState, StatCard } from '../components/ui.jsx';
-import { repostExpenseJournal, repostPaymentJournal, repostBankTxnJournal, linkBankTxnToEntry } from '../lib/db.js';
-import { findBookedTwice } from '../lib/bankMatch.js';
+import { repostExpenseJournal, repostPaymentJournal, repostBankTxnJournal, linkBankTxnToEntry, markNotDouble, deletePaymentAndRecalc, deleteExpense, deleteJournal } from '../lib/db.js';
+import { findBookedTwice, doubleHint, pairKey } from '../lib/bankMatch.js';
 import { tallyExpense, tallyPayment } from '../lib/tally.js';
 
 const AUTO_IMPORT_NOTE = 'Auto-imported from bank statement';
@@ -33,7 +33,7 @@ function reasonText(r) {
 
 export function JournalHealthView({
   expenses, payments, bankTransactions, journalEntries, journalLines = [], invoices, accounts, bankAccounts,
-  bankLinks = [], businesses, activeBiz, reload,
+  bankLinks = [], parties = [], reviewedDoubles = [], reviewedDoublesReady = true, businesses, activeBiz, reload,
 }) {
   const [busyId, setBusyId] = useState(null);
   const [bulkBusy, setBulkBusy] = useState(false);
@@ -71,8 +71,81 @@ export function JournalHealthView({
   }, [bankTransactions, bankAccounts, activeBiz, journalEntries, bankLinks]);
 
   // Money booked twice: a bank import + your own entry for the same bank movement.
-  const doubles = useMemo(() => findBookedTwice({ journalEntries, journalLines, accounts, bankTransactions, bankLinks, bizId: activeBiz || null }),
-    [journalEntries, journalLines, accounts, bankTransactions, bankLinks, activeBiz]);
+  const reviewedSet = useMemo(() => new Set(reviewedDoubles.map(r => pairKey(r.journal_a, r.journal_b))), [reviewedDoubles]);
+  const doubles = useMemo(() => findBookedTwice({ journalEntries, journalLines, accounts, bankTransactions, bankLinks, bizId: activeBiz || null, reviewed: reviewedSet }),
+    [journalEntries, journalLines, accounts, bankTransactions, bankLinks, activeBiz, reviewedSet]);
+
+  // ── "Same payment entered twice?": what each entry really is, and what the bank says ──
+  const bizBankRows = useMemo(() => {
+    const ids = new Set((activeBiz ? bankAccounts.filter(b => b.business_id === activeBiz) : bankAccounts).map(b => b.id));
+    return bankTransactions.filter(t => ids.has(t.bank_account_id));
+  }, [bankTransactions, bankAccounts, activeBiz]);
+  const bankRowFor = useMemo(() => Object.fromEntries(bankTransactions.filter(t => t.matched_journal_id).map(t => [t.matched_journal_id, t])), [bankTransactions]);
+  const linkedPay = useMemo(() => new Set(bankLinks.map(l => l.payment_id)), [bankLinks]);
+
+  function describe(e) {
+    const bankRow = bankRowFor[e.id];
+    if (e.source === 'payment') {
+      const p = payments.find(x => x.id === e.source_id);
+      const inv = p && invoices.find(i => i.id === p.invoice_id);
+      const party = parties.find(x => x.id === (p?.party_id || inv?.party_id));
+      return { kind: 'payment', rec: p, ref: p?.reference || '', linked: !!bankRow || (p && linkedPay.has(p.id)),
+        main: [inv ? (inv.invoice_number || inv.proforma_number || 'invoice') : 'no invoice', party?.name].filter(Boolean).join(' · '),
+        sub: [p?.method, p?.reference && `Ref ${p.reference}`, p?.notes].filter(Boolean).join(' · ') };
+    }
+    if (e.source === 'expense') {
+      const x = expenses.find(r => r.id === e.source_id);
+      return { kind: 'expense', rec: x, ref: x?.reference || '', linked: !!bankRow,
+        main: [x?.category, x?.description].filter(Boolean).join(' · ') || e.description,
+        sub: [x?.payee && `To ${x.payee}`, x?.method, x?.reference && `Ref ${x.reference}`, x?.logged_by && `by ${x.logged_by}`].filter(Boolean).join(' · ') };
+    }
+    const manual = !e.source || e.source === 'manual';
+    return { kind: manual ? 'manual' : 'other', rec: null, ref: '', linked: !!bankRow,
+      main: e.description || '—', sub: [e.narration, e.names?.join(', ')].filter(Boolean).join(' · ') };
+  }
+
+  const reviewRows = useMemo(() => doubles.review.map(r => {
+    const da = describe(r.a), db = describe(r.b);
+    const hint = doubleHint({ date: r.a.entry_date, move: r.a.move, bankRows: bizBankRows, refA: da.ref, refB: db.ref, linkedA: da.linked, linkedB: db.linked });
+    return { ...r, da, db, hint };
+  }).sort((x, y) => ({ double: 0, unsure: 1, real: 2 }[x.hint.verdict] - { double: 0, unsure: 1, real: 2 }[y.hint.verdict])),
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  [doubles, payments, expenses, invoices, parties, bizBankRows, bankRowFor, linkedPay]);
+
+  async function notDouble(r) {
+    setBusyId(r.a.id + r.b.id);
+    try { await markNotDouble(r.a.id, r.b.id); await reload(); }
+    catch (e) { alert(e.message || 'Could not save'); }
+    setBusyId(null);
+  }
+  async function markAllReal() {
+    const list = reviewRows.filter(r => r.hint.verdict === 'real');
+    if (!confirm(`Mark ${list.length} pair${list.length === 1 ? '' : 's'} as not doubles?\n\nFor each, the bank statement shows both payments (or each is linked to its own bank row).`)) return;
+    setBulkBusy(true);
+    let ok = 0; const errs = [];
+    for (const r of list) { try { await markNotDouble(r.a.id, r.b.id, 'bank shows both'); ok++; } catch (e) { errs.push(e.message); break; } }
+    setFixMsg(`Marked ${ok} as not doubles.${errs.length ? ' ' + errs[0] : ''}`);
+    setBulkBusy(false);
+    await reload();
+  }
+  async function deleteOne(r, which) {
+    const e = which === 'a' ? r.a : r.b, d = which === 'a' ? r.da : r.db, other = which === 'a' ? r.b : r.a;
+    const what = d.kind === 'payment' ? `payment of ${fmt(d.rec?.amount)} (${d.main})` : d.kind === 'expense' ? `expense of ${fmt(d.rec?.amount)} (${d.main})` : `journal voucher ${e.reference || ''} (${fmt(r.amount)})`;
+    const extra = d.kind === 'payment' ? '\nThe invoice status is recalculated.' : d.kind === 'expense' ? '\nIts screenshot and bill files are removed too.' : '';
+    const warnLinked = d.linked ? '\n\n⚠ This one is linked to a bank row; usually you keep the linked one and delete the other.' : '';
+    if (!confirm(`Delete the ${what}?\nIts journal entry is removed and the other entry (${other.reference || 'kept'}) stays.${extra}${warnLinked}`)) return;
+    setBusyId(e.id);
+    try {
+      const bankRow = bankRowFor[e.id];
+      if (d.kind === 'payment' && d.rec) await deletePaymentAndRecalc(d.rec, invoices, payments);
+      else if (d.kind === 'expense' && d.rec) await deleteExpense(d.rec.id, d.rec.attachment_path, d.rec.bill_path);
+      else await deleteJournal(e.id);
+      // the bank row that pointed at the deleted entry now points at the one you kept
+      if (bankRow && !bankRowFor[other.id]) { try { await linkBankTxnToEntry(bankRow.id, other.id); } catch (_) { /* shows up in Journal Health to re-post */ } }
+      await reload();
+    } catch (err) { alert(err.message || 'Delete failed'); }
+    setBusyId(null);
+  }
   const [fixMsg, setFixMsg] = useState('');
 
   async function fixDouble(pair) {
@@ -191,28 +264,53 @@ export function JournalHealthView({
         </div>
       )}
 
-      {doubles.review.length > 0 && (
+      {reviewRows.length > 0 && (
         <div className="card" style={{ marginBottom: 18 }}>
-          <div className="card-head">🔎 Same payment entered twice? ({doubles.review.length})</div>
+          <div className="card-head" style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+            <span>🔎 Same payment entered twice? ({reviewRows.length})</span>
+            <span style={{ fontSize: 11, fontWeight: 400, color: 'var(--text3)' }}>
+              {reviewRows.filter(r => r.hint.verdict === 'double').length} likely doubles · {reviewRows.filter(r => r.hint.verdict === 'real').length} likely both real
+            </span>
+            {reviewRows.some(r => r.hint.verdict === 'real') && (
+              <button className="btn btn-ghost btn-sm" style={{ marginLeft: 'auto' }} onClick={markAllReal} disabled={bulkBusy || !reviewedDoublesReady}>
+                ✓ Mark {reviewRows.filter(r => r.hint.verdict === 'real').length} "both real" as not doubles
+              </button>
+            )}
+          </div>
           <p style={{ fontSize: 12, color: 'var(--text2)', lineHeight: 1.6, margin: '0 0 10px' }}>
-            Two of your own entries move the same amount through the bank on the same day. That can be two genuine payments,
-            or one payment entered twice (for example once as an expense and once as a journal voucher).
-            If it's a double, delete the extra one from Expenses or Journal Vouchers.
+            Two of your own entries move the same amount through the bank on the same day. Check each pair against your bank statement:
+            if it's two real payments press <strong style={{ color: 'var(--text)' }}>Not a double</strong> and it won't show again;
+            if one was entered twice, delete the extra one here (a payment's invoice status is recalculated).
           </p>
+          {!reviewedDoublesReady && <p style={{ fontSize: 12, color: 'var(--amber)', margin: '0 0 10px' }}>To remember "Not a double", run <code>sql/migrations/007_reviewed_doubles.sql</code> in Supabase once.</p>}
+          {fixMsg && <p style={{ fontSize: 12, color: 'var(--green)', margin: '0 0 8px' }}>{fixMsg}</p>}
           <div className="table-wrap">
             <table>
-              <thead><tr><th>Date</th><th>Entry 1</th><th>Entry 2</th><th className="r">Amount</th></tr></thead>
+              <thead><tr><th>Date · amount</th><th>Entry 1</th><th>Entry 2</th><th>Check</th></tr></thead>
               <tbody>
-                {doubles.review.map(r => (
+                {reviewRows.map(r => (
                   <tr key={r.a.id + r.b.id}>
-                    <td className="mono" style={{ fontSize: 11 }}>{fmtDate(r.a.entry_date)}</td>
-                    {[r.a, r.b].map(e => (
-                      <td key={e.id} style={{ fontSize: 11 }}>
-                        <div className="mono">{e.reference || '—'} <span className="tag" style={{ marginLeft: 4 }}>{SOURCE_WORD[e.source] || e.source || 'Manual'}</span></div>
-                        <div style={{ color: 'var(--text3)' }}>{e.description}{e.names?.length ? ` · ${e.names.join(', ')}` : ''}</div>
+                    <td className="mono" style={{ fontSize: 11, whiteSpace: 'nowrap' }}>{fmtDate(r.a.entry_date)}<div style={{ fontWeight: 600, fontSize: 12.5, color: r.a.move > 0 ? 'var(--green)' : 'var(--red)' }}>{r.a.move > 0 ? '+' : '−'}{fmt(r.amount)}</div></td>
+                    {[['a', r.a, r.da], ['b', r.b, r.db]].map(([w, e, d]) => (
+                      <td key={w} style={{ fontSize: 11, verticalAlign: 'top' }}>
+                        <div className="mono">{e.reference || '—'} <span className="tag" style={{ marginLeft: 4 }}>{SOURCE_WORD[e.source] || e.source || 'Manual'}</span>{d.linked && <span title="Linked to a bank statement row" style={{ marginLeft: 4, color: '#5ca0ff' }}>🔗 in bank</span>}</div>
+                        <div style={{ color: 'var(--text)', marginTop: 2 }}>{d.main}</div>
+                        {d.sub && <div style={{ color: 'var(--text3)' }}>{d.sub}</div>}
+                        {(d.kind === 'payment' || d.kind === 'expense' || d.kind === 'manual') && (
+                          <button className="btn btn-ghost btn-sm" style={{ marginTop: 4, fontSize: 10.5, color: 'var(--red)' }} disabled={busyId === e.id || bulkBusy} onClick={() => deleteOne(r, w)}>
+                            {busyId === e.id ? 'Deleting…' : '🗑 Delete this one'}
+                          </button>
+                        )}
                       </td>
                     ))}
-                    <td className="r mono">{fmt(r.amount)}</td>
+                    <td style={{ fontSize: 11, verticalAlign: 'top', minWidth: 190 }}>
+                      <div style={{ color: r.hint.verdict === 'double' ? 'var(--red)' : r.hint.verdict === 'real' ? 'var(--green)' : 'var(--amber)' }}>
+                        {r.hint.verdict === 'double' ? '⚠ ' : r.hint.verdict === 'real' ? '✓ ' : '? '}{r.hint.text}
+                      </div>
+                      <button className="btn btn-ghost btn-sm" style={{ marginTop: 6 }} disabled={busyId === r.a.id + r.b.id || bulkBusy || !reviewedDoublesReady} onClick={() => notDouble(r)}>
+                        {busyId === r.a.id + r.b.id ? 'Saving…' : '✓ Not a double'}
+                      </button>
+                    </td>
                   </tr>
                 ))}
               </tbody>
