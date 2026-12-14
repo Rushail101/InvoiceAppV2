@@ -12,6 +12,7 @@ import { useState, useMemo } from 'react';
 import { fmt, fmtDate, today } from '../lib/constants.js';
 import { parseICICIXls } from './BankImport.jsx';
 import { saveJournal } from '../lib/db.js';
+import { bankLedgerIds } from '../lib/bankMatch.js';
 
 const DAY_MS = 86400000;
 const DATE_WINDOW = 3; // days tolerance for matching
@@ -47,8 +48,10 @@ export function matchBankToJE(bankTxns, journalEntries, journalLines, accounts, 
   const matched = [];
   const usedJEs = new Set();
 
-  const bankAcct = accounts.find(a => a.name.toLowerCase().includes('bank'));
-  if (!bankAcct) return matched;
+  // Every bank ledger ("Bank Account", "ICICI Bank"…) — not just the first account with "bank" in
+  // its name, which could be "Bank Charges" and then nothing ever matched.
+  const bankIds = bankLedgerIds(accounts);
+  if (!bankIds.size) return matched;
 
   for (const btxn of bankTxns) {
     if (matchedBankIds.has(btxn.id)) continue;
@@ -65,11 +68,11 @@ export function matchBankToJE(bankTxns, journalEntries, journalLines, accounts, 
       if (Math.abs(bDate - jeDate) > DATE_WINDOW * DAY_MS) continue;
 
       const lines = journalLines.filter(l => l.journal_id === je.id);
-      const bankLine = lines.find(l => l.account_id === bankAcct.id && l.type === expectedLineType);
+      const bankLine = lines.find(l => bankIds.has(l.account_id) && l.type === expectedLineType);
       if (!bankLine) continue;
 
       if (Math.abs(Number(bankLine.amount) - bAmt) < 0.5) {
-        const otherLine = lines.find(l => l.account_id !== bankAcct.id);
+        const otherLine = lines.find(l => !bankIds.has(l.account_id));
         const otherAcct = otherLine ? accounts.find(a => a.id === otherLine.account_id) : null;
         matched.push({ bankTxn: btxn, match: je, matchType: 'journal', account: otherAcct });
         usedJEs.add(je.id);
@@ -113,7 +116,8 @@ export function ReconciliationView({
   }
 
   const bizAccounts  = accounts.filter(a => a.business_id === activeBiz);
-  const bankAcct     = bizAccounts.find(a => a.name.toLowerCase().includes('bank'));
+  const bankIdsBiz   = bankLedgerIds(bizAccounts);
+  const bankAcct     = bizAccounts.find(a => /bank account/i.test(a.name)) || bizAccounts.find(a => bankIdsBiz.has(a.id));
 
   const { matchedPayments, matchedJEs, unmatchedBank, inBooksNotBank, closing, trialBalance, reconciled, rangeLabel } = useMemo(() => {
     let filtered, monthStart, monthEnd, rangeLabel;
@@ -159,7 +163,7 @@ export function ReconciliationView({
     );
     let tbDebit = 0, tbCredit = 0;
     if (bankAcct) {
-      journalLines.filter(l => relevantJEs.has(l.journal_id) && l.account_id === bankAcct.id)
+      journalLines.filter(l => relevantJEs.has(l.journal_id) && bankIdsBiz.has(l.account_id))
         .forEach(l => { if (l.type === 'debit') tbDebit += Number(l.amount || 0); else if (l.type === 'credit') tbCredit += Number(l.amount || 0); });
     }
     const trialBalance = tbDebit - tbCredit;
@@ -170,7 +174,7 @@ export function ReconciliationView({
       const jeDate = parseDate(je.entry_date);
       if (jeDate < monthStart || jeDate > monthEnd) return false;
       if (matchedJEIds.has(je.id)) return false;
-      return journalLines.some(l => l.journal_id === je.id && bankAcct && l.account_id === bankAcct.id);
+      return journalLines.some(l => l.journal_id === je.id && bankIdsBiz.has(l.account_id));
     });
 
     const reconciled = closing !== null && Math.abs(closing - trialBalance) < 1;

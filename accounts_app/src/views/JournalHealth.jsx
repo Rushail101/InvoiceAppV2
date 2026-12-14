@@ -13,10 +13,13 @@
 import { useState, useMemo } from 'react';
 import { fmt, fmtDate } from '../lib/constants.js';
 import { EmptyState, StatCard } from '../components/ui.jsx';
-import { repostExpenseJournal, repostPaymentJournal, repostBankTxnJournal } from '../lib/db.js';
+import { repostExpenseJournal, repostPaymentJournal, repostBankTxnJournal, linkBankTxnToEntry } from '../lib/db.js';
+import { findBookedTwice } from '../lib/bankMatch.js';
 import { tallyExpense, tallyPayment } from '../lib/tally.js';
 
 const AUTO_IMPORT_NOTE = 'Auto-imported from bank statement';
+
+const SOURCE_WORD = { manual: 'Journal voucher', expense: 'Expense', payment: 'Payment', purchase_bill: 'Purchase bill', bank_import: 'Bank import' };
 
 const REASON_LABEL = {
   account_not_found: 'Missing account in Chart of Accounts',
@@ -63,8 +66,34 @@ export function JournalHealthView({
     // A credit linked to a payment (Bank Receipts) is already in the books through that payment's own
     // journal entry — it intentionally has no bank_import entry, and re-posting one would double-count it.
     const linkedBankIds = new Set(bankLinks.map(l => l.bank_txn_id));
-    return bankTransactions.filter(t => bizBankAccountIds.has(t.bank_account_id) && !postedKeys.has(`bank_import:${t.id}`) && !linkedBankIds.has(t.id) && !t.pending_link && !t.link_dismissed);
+    // A row linked to one of your own entries (matched_journal_id) is booked through that entry.
+    return bankTransactions.filter(t => bizBankAccountIds.has(t.bank_account_id) && !postedKeys.has(`bank_import:${t.id}`) && !linkedBankIds.has(t.id) && !t.matched_journal_id && !t.pending_link && !t.link_dismissed);
   }, [bankTransactions, bankAccounts, activeBiz, journalEntries, bankLinks]);
+
+  // Money booked twice: a bank import + your own entry for the same bank movement.
+  const doubles = useMemo(() => findBookedTwice({ journalEntries, journalLines, accounts, bankTransactions, bankLinks, bizId: activeBiz || null }),
+    [journalEntries, journalLines, accounts, bankTransactions, bankLinks, activeBiz]);
+  const [fixMsg, setFixMsg] = useState('');
+
+  async function fixDouble(pair) {
+    setBusyId(pair.bankEntry.id);
+    try { await linkBankTxnToEntry(pair.bankEntry.source_id, pair.entry.id); await reload(); }
+    catch (e) { alert(e.message || 'Fix failed'); }
+    setBusyId(null);
+  }
+  async function fixAllDoubles() {
+    const list = doubles.twice;
+    if (!confirm(`Fix ${list.length} double${list.length === 1 ? '' : 's'}?\n\nFor each one your own entry is kept, the bank import's copy is removed, and the bank row is linked to your entry. The money stays in your books once.`)) return;
+    setBulkBusy(true); setFixMsg('');
+    let ok = 0; const errs = [];
+    for (const pair of list) {
+      try { await linkBankTxnToEntry(pair.bankEntry.source_id, pair.entry.id); ok++; }
+      catch (e) { errs.push(`${pair.bankEntry.reference}: ${e.message}`); }
+    }
+    setFixMsg(`Fixed ${ok}.${errs.length ? ` Couldn't fix ${errs.length}: ${errs.slice(0, 3).join('; ')}` : ''}`);
+    setBulkBusy(false);
+    await reload();
+  }
 
   const totalOrphans = orphanExpenses.length + orphanPayments.length + orphanBankTxns.length;
   const totalOrphanAmount =
@@ -123,6 +152,74 @@ export function JournalHealthView({
         <StatCard label="Orphan Expenses" value={orphanExpenses.length} color="red" />
         <StatCard label="Orphan Payments + Bank Txns" value={orphanPayments.length + orphanBankTxns.length} color="red" />
       </div>
+
+      {doubles.twice.length > 0 && (
+        <div className="card" style={{ marginBottom: 18, borderColor: 'var(--red)' }}>
+          <div className="card-head" style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+            <span>⚠️ Booked twice ({doubles.twice.length}) · {fmt(doubles.twice.reduce((t, d) => t + d.amount, 0))}</span>
+            <button className="btn btn-primary btn-sm" style={{ marginLeft: 'auto' }} onClick={fixAllDoubles} disabled={bulkBusy}>
+              {bulkBusy ? 'Fixing…' : `Fix all ${doubles.twice.length}`}
+            </button>
+          </div>
+          <p style={{ fontSize: 12, color: 'var(--text2)', lineHeight: 1.6, margin: '0 0 10px' }}>
+            These bank statement rows were imported as their own entry although you had already entered the same payment
+            (same amount, same direction, within 3 days). Your bank balance, P&L and reports count them twice.
+            <strong style={{ color: 'var(--text)' }}> Fix</strong> keeps your entry, removes the bank import's copy, and links the bank row to your entry.
+          </p>
+          {fixMsg && <p style={{ fontSize: 12, color: 'var(--green)', margin: '0 0 8px' }}>{fixMsg}</p>}
+          <div className="table-wrap">
+            <table>
+              <thead><tr><th>Bank row</th><th>Your entry (kept)</th><th className="r">Amount</th><th></th></tr></thead>
+              <tbody>
+                {doubles.twice.map(d => (
+                  <tr key={d.bankEntry.id}>
+                    <td style={{ fontSize: 11 }}>
+                      <div className="mono">{fmtDate(d.bankEntry.entry_date)} · {d.bankEntry.reference}</div>
+                      <div style={{ color: 'var(--text3)', maxWidth: 330, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }} title={d.bankEntry.description}>{d.bankEntry.description}</div>
+                    </td>
+                    <td style={{ fontSize: 11 }}>
+                      <div className="mono">{fmtDate(d.entry.entry_date)} · {d.entry.reference || '—'} <span className="tag" style={{ marginLeft: 4 }}>{SOURCE_WORD[d.entry.source] || d.entry.source || 'Manual'}</span></div>
+                      <div style={{ color: 'var(--text3)' }}>{d.entry.description}{d.entry.names?.length ? ` · ${d.entry.names.join(', ')}` : ''}</div>
+                    </td>
+                    <td className="r mono" style={{ color: 'var(--red)' }}>{fmt(d.amount)}</td>
+                    <td><button className="btn btn-ghost btn-sm" disabled={busyId === d.bankEntry.id || bulkBusy} onClick={() => fixDouble(d)}>{busyId === d.bankEntry.id ? 'Fixing…' : 'Fix'}</button></td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
+
+      {doubles.review.length > 0 && (
+        <div className="card" style={{ marginBottom: 18 }}>
+          <div className="card-head">🔎 Same payment entered twice? ({doubles.review.length})</div>
+          <p style={{ fontSize: 12, color: 'var(--text2)', lineHeight: 1.6, margin: '0 0 10px' }}>
+            Two of your own entries move the same amount through the bank on the same day. That can be two genuine payments,
+            or one payment entered twice (for example once as an expense and once as a journal voucher).
+            If it's a double, delete the extra one from Expenses or Journal Vouchers.
+          </p>
+          <div className="table-wrap">
+            <table>
+              <thead><tr><th>Date</th><th>Entry 1</th><th>Entry 2</th><th className="r">Amount</th></tr></thead>
+              <tbody>
+                {doubles.review.map(r => (
+                  <tr key={r.a.id + r.b.id}>
+                    <td className="mono" style={{ fontSize: 11 }}>{fmtDate(r.a.entry_date)}</td>
+                    {[r.a, r.b].map(e => (
+                      <td key={e.id} style={{ fontSize: 11 }}>
+                        <div className="mono">{e.reference || '—'} <span className="tag" style={{ marginLeft: 4 }}>{SOURCE_WORD[e.source] || e.source || 'Manual'}</span></div>
+                        <div style={{ color: 'var(--text3)' }}>{e.description}{e.names?.length ? ` · ${e.names.join(', ')}` : ''}</div>
+                      </td>
+                    ))}
+                    <td className="r mono">{fmt(r.amount)}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
 
       <div className="card" style={{ marginBottom: 18 }}>
         <div className="card-head">What this checks</div>

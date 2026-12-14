@@ -6,7 +6,7 @@
  */
 import { useState, useCallback, useRef } from 'react';
 import { fmt } from '../lib/constants.js';
-import { saveBankTxnWithJournal, saveBankTxnHeld, savePayment, updateInvoiceStatus } from '../lib/db.js';
+import { saveBankTxnWithJournal, saveBankTxnHeld, saveBankTxnInBooks, savePayment, updateInvoiceStatus } from '../lib/db.js';
 import { matchBankToPayments, matchBankToJE } from './Reconciliation.jsx';
 
 // ── XLS Parser (same as BankImport, extracted) ────────────────────────────────
@@ -243,23 +243,29 @@ export function BulkImportView({ bankAccounts, bankTransactions = [], accounts, 
   }
 
   async function handlePostAll() {
-    const toPost = allTxns.filter(t => t.approved && !t.skip);
+    // Rows already in your books are saved too (so the bank statement is complete) but only
+    // linked to your entry, never booked again.
+    const toPost = allTxns.filter(t => (t.approved && !t.skip) || t.alreadyInBooks);
     if (!toPost.length) { setError('No transactions approved.'); return; }
     setStep('posting');
-    let posted = 0, jePosted = 0, skipped = 0, held = 0;
+    let posted = 0, jePosted = 0, skipped = 0, held = 0, linked = 0;
     const errors = [];
 
     for (let i = 0; i < toPost.length; i++) {
       if (i % 10 === 0) setProgress(`Posting ${i + 1} / ${toPost.length}…`);
       const t = toPost[i];
       try {
-        const result = t.hold
+        const result = t.alreadyInBooks
+          ? await saveBankTxnInBooks(t)
+          : t.hold
           ? await saveBankTxnHeld(t)
           : await saveBankTxnWithJournal(
               { ...t, partyId: null, _overrideDebit: t.cls.dr, _overrideCredit: t.cls.cr },
               accounts, selectedBankBiz
             );
-        if (result.journalId) jePosted++; else if (!t.hold) skipped++;
+        if (result.matched) linked++;
+        else if (t.alreadyInBooks) held++;
+        else if (result.journalId) jePosted++; else if (!t.hold) skipped++;
         if (t.hold) held++;
         posted++;
       } catch (e) {
@@ -267,7 +273,7 @@ export function BulkImportView({ bankAccounts, bankTransactions = [], accounts, 
       }
     }
 
-    setResults({ posted, jePosted, skipped, held, errors });
+    setResults({ posted, jePosted, skipped, held, linked, errors });
     setStep('done');
     reload();
   }
@@ -370,7 +376,7 @@ export function BulkImportView({ bankAccounts, bankTransactions = [], accounts, 
           {alreadyInBooks.length > 0 && (
             <div style={{ marginBottom: 20 }}>
               <div style={{ fontSize: 13, fontWeight: 600, color: '#5ca0ff', marginBottom: 10 }}>
-                ℹ {alreadyInBooks.length} transaction{alreadyInBooks.length !== 1 ? 's' : ''} already in your books — won't be posted again
+                ℹ {alreadyInBooks.length} transaction{alreadyInBooks.length !== 1 ? 's' : ''} already in your books — saved to the statement and linked to your entry, not booked again
               </div>
               <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
                 {alreadyInBooks.map((t, i) => (
@@ -455,6 +461,7 @@ export function BulkImportView({ bankAccounts, bankTransactions = [], accounts, 
             {[
               { label: 'Transactions posted', val: results.posted, color: '#4ade80' },
               { label: 'Journal entries created', val: results.jePosted, color: '#60a5fa' },
+              ...(results.linked ? [{ label: 'Linked to your entries (not booked twice)', val: results.linked, color: '#5ca0ff' }] : []),
               ...(results.held ? [{ label: 'Held for linking (Bank Receipts)', val: results.held, color: '#fbbf24' }] : []),
               { label: 'JEs skipped (no account)', val: results.skipped, color: '#fbbf24' },
               { label: 'Errors', val: results.errors.length, color: '#f87171' },

@@ -424,7 +424,7 @@ export async function deletePayment(id) {
 // (retroactively posting an existing payment row that never got a journal —
 // see JournalHealthView). Never throws; always returns a skipped/skipReason
 // result so a batch re-post can continue past individual failures.
-async function postPaymentJournal(payRow, isPurchase) {
+async function postPaymentJournal(payRow, isPurchase, { absorb = true } = {}) {
   if (!payRow.business_id) return { journalId: null, skipped: true, skipReason: 'no_business_id' };
 
   const bankAcct = await settlementAccount(payRow.business_id, payRow.method);
@@ -456,17 +456,50 @@ async function postPaymentJournal(payRow, isPurchase) {
   const { error: lErr } = await supabase.from('journal_lines').insert(lines);
   if (lErr) return { journalId: jnl.id, skipped: true, skipReason: lErr.message };
 
-  return { journalId: jnl.id, skipped: false };
+  const absorbed = absorb ? await absorbBankImport(jnl.id) : null;
+  return { journalId: jnl.id, skipped: false, absorbed };
 }
 
-export async function savePaymentWithJournal(data) {
+// absorb: false when the caller links this payment to a specific bank row itself (Bank Receipts),
+// so it must not also be matched to some other bank row of the same amount.
+export async function savePaymentWithJournal(data, { absorb = true } = {}) {
   const isPurchase = data.invoice_type === 'purchase';
   const { invoice_type, ...payRecord } = data; // invoice_type isn't a real payments column
   const { data: payRow, error } = await supabase.from('payments').insert(payRecord).select().single();
   if (error) throw error;
 
-  const result = await postPaymentJournal(payRow, isPurchase);
+  const result = await postPaymentJournal(payRow, isPurchase, { absorb });
   return { id: payRow.id, ...result };
+}
+
+// ── Never book the same bank money twice ──────────────────────────────────────
+// All three use database functions from sql/migrations/006_bank_no_double.sql. Until that has
+// been run they quietly do nothing, so the app behaves exactly as before.
+let noDoubleReady = true;
+const missingFn = (error) => /function .* does not exist|Could not find the function|PGRST202|42883/i.test(`${error?.message} ${error?.code}`);
+
+// Before a bank row gets its own journal entry: link it to your entry for the same money, if any.
+export async function matchBankTxn(txnId) {
+  if (!noDoubleReady || !txnId) return null;
+  const { data, error } = await supabase.rpc('match_bank_txn', { p_txn_id: txnId });
+  if (error) { if (missingFn(error)) noDoubleReady = false; else console.warn('match_bank_txn', error); return null; }
+  return data || null;
+}
+
+// After you save a JV / expense / payment: if a bank import already booked that money,
+// point the bank row at your entry and remove the import's copy.
+export async function absorbBankImport(journalId) {
+  if (!noDoubleReady || !journalId) return null;
+  const { data, error } = await supabase.rpc('absorb_bank_import', { p_journal_id: journalId });
+  if (error) { if (missingFn(error)) noDoubleReady = false; else console.warn('absorb_bank_import', error); return null; }
+  return data || null;
+}
+
+// Journal Health "Fix": keep your entry, remove the bank import's copy, link the bank row.
+export async function linkBankTxnToEntry(txnId, journalId) {
+  const { data, error } = await supabase.rpc('link_bank_txn', { p_txn_id: txnId, p_journal_id: journalId });
+  if (error) throw new Error(missingFn(error) ? 'Run sql/migrations/006_bank_no_double.sql in Supabase first.' : error.message);
+  return data;
 }
 
 // ── Bank credit <-> payment links ──────────────────────────────────────────────
@@ -513,7 +546,7 @@ export async function recordReceiptFromBank({ txn, invoice, amount, hasJournal, 
     if (error) throw error;
     payment = data;
   } else {
-    const res = await savePaymentWithJournal({ ...rec, invoice_type: invoice.type });
+    const res = await savePaymentWithJournal({ ...rec, invoice_type: invoice.type }, { absorb: false });
     const { data, error } = await supabase.from('payments').select('*').eq('id', res.id).single();
     if (error) throw error;
     payment = data;
@@ -562,6 +595,7 @@ export async function saveJournal(entry, lines, id) {
   const rows = lines.map(l => ({ ...l, journal_id: jid }));
   const { error: e2 } = await supabase.from('journal_lines').insert(rows);
   if (e2) throw e2;
+  if (entry.source !== 'reversal') await absorbBankImport(jid);
   return jid;
 }
 export async function deleteJournal(id) {
@@ -744,7 +778,8 @@ async function postExpenseJournal(expRow) {
 
   // Only now, with the entry and both lines confirmed written, mark it posted.
   await supabase.from('expenses').update({ journal_posted: true }).eq('id', expRow.id);
-  return { journalId: jnl.id, skipped: false };
+  const absorbed = await absorbBankImport(jnl.id);
+  return { journalId: jnl.id, skipped: false, absorbed };
 }
 
 export async function saveExpenseWithJournal(data) {
@@ -782,6 +817,11 @@ export async function repostExpenseJournal(expRow) {
 async function postBankTxnJournal(txnRow, accounts, bizId, overrideMapping) {
   let mapping = overrideMapping;
   if (!mapping) mapping = classifyBankTransaction(txnRow, bizId);
+
+  // Already in your books (a payment, expense or JV for the same money)? Link to it instead
+  // of booking it a second time. See sql/migrations/006_bank_no_double.sql.
+  const linked = await matchBankTxn(txnRow.id);
+  if (linked) return { journalId: null, matched: true, matchedJournalId: linked.journal_id, matchedRef: linked.reference, matchedSource: linked.source, mapping, skipped: false };
 
   if (!bizId) {
     console.warn('JE skipped: no business_id resolvable for bank txn', txnRow);
@@ -872,6 +912,16 @@ export async function saveBankTxnHeld(txnData) {
   }).select().single();
   if (error) throw new Error(`${error.message} — run sql/migrations/003_bank_pending_link.sql in Supabase first.`);
   return { txnId: data.id };
+}
+
+// A statement row the importer recognised as already in your books: save it (so the bank
+// statement is complete) and link it to your entry. If the database can't confirm the match,
+// it stays on hold for linking — it is never booked a second time.
+export async function saveBankTxnInBooks(txnData) {
+  const held = await saveBankTxnHeld(txnData);
+  const linked = await matchBankTxn(held.txnId);
+  if (linked) await supabase.from('bank_transactions').update({ pending_link: false }).eq('id', held.txnId);
+  return { txnId: held.txnId, matched: !!linked, matchedRef: linked?.reference || null, journalId: null };
 }
 
 // Import a parsed statement as held rows (no journal entries). Duplicates must be filtered by the caller.

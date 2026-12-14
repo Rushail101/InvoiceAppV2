@@ -571,7 +571,8 @@ function ExpenseModal({ onClose, onSave, businesses, parties, activeBiz, expense
 }
 
 // ─── BANK RECONCILIATION ─────────────────────────────────────────────────────
-export function BankView({ bankAccounts, bankTransactions, businesses, parties, invoices, payments, accounts, bankLinks = [], activeBiz, reload }) {
+export function BankView({ bankAccounts, bankTransactions, businesses, parties, invoices, payments, accounts, bankLinks = [], journalEntries = [], activeBiz, reload }) {
+  const journalRefs = Object.fromEntries(journalEntries.map(j => [j.id, j.reference || j.description || 'your entry']));
   const [selectedBank, setSelectedBank] = useState('');
   const [showAddBank, setShowAddBank] = useState(false);
   const [showAddTxn, setShowAddTxn] = useState(false);
@@ -636,7 +637,10 @@ export function BankView({ bankAccounts, bankTransactions, businesses, parties, 
                     return (
                       <tr key={t.id}>
                         <td className="mono" style={{ fontSize: 11 }}>{fmtDate(t.txn_date)}</td>
-                        <td style={{ fontWeight: 500, fontSize: 12.5 }}>{t.description}</td>
+                        <td style={{ fontWeight: 500, fontSize: 12.5 }}>
+                          {t.description}
+                          {t.matched_journal_id && <div style={{ fontSize: 10, color: '#5ca0ff', fontWeight: 400 }} title="This money was already in your books, so the bank row is linked to your entry instead of being booked again">🔗 in books as {journalRefs[t.matched_journal_id] || 'your entry'}</div>}
+                        </td>
                         <td className="mono" style={{ fontSize: 10, color: 'var(--text3)' }}>{t.reference || '—'}</td>
                         <td><span className={`tag`} style={{ color: t.type === 'credit' ? 'var(--green)' : 'var(--red)', borderColor: t.type === 'credit' ? 'var(--green)' : 'var(--red)' }}>{t.type}</span></td>
                         <td className="r mono" style={{ color: t.type === 'credit' ? 'var(--green)' : 'var(--red)' }}>{t.type === 'credit' ? '+' : '-'}{fmt(t.amount)}</td>

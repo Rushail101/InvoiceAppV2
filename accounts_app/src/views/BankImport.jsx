@@ -260,7 +260,7 @@ export function BankImportModal({
     if (!toPost.length) { setError('Approve at least one transaction.'); return; }
     setStep('posting');
     setError('');
-    let posted = 0, jePosted = 0, jeSkipped = 0;
+    let posted = 0, jePosted = 0, jeSkipped = 0, jeLinked = 0;
     const results = [];
 
     for (let i = 0; i < toPost.length; i++) {
@@ -279,11 +279,13 @@ export function BankImportModal({
 
         const result = await saveBankTxnWithJournal(txnForJe, accounts, activeBiz?.id || activeBiz);
         results.push({ row, result });
-        if (result.journalId) jePosted++;
+        if (result.matched) jeLinked++;
+        else if (result.journalId) jePosted++;
         else jeSkipped++;
 
         // Invoice payment linkage
-        if (row.type === 'credit' && row.editedInvoiceId && row.postAs === 'payment') {
+        // (if the bank row matched a payment you already recorded, don't record it again)
+        if (row.type === 'credit' && row.editedInvoiceId && row.postAs === 'payment' && result.matchedSource !== 'payment') {
           const inv = invoices.find(i => i.id === row.editedInvoiceId);
           if (inv) {
             const existingPaid = payments.filter(p => p.invoice_id === row.editedInvoiceId).reduce((s, p) => s + Number(p.amount), 0);
@@ -308,7 +310,7 @@ export function BankImportModal({
     }
 
     setJeResults(results);
-    setProgress(`✅ Posted ${posted} transactions · ${jePosted} journal entries · ${jeSkipped} skipped (accounts not found).`);
+    setProgress(`✅ Posted ${posted} transactions · ${jePosted} journal entries${jeLinked ? ` · ${jeLinked} already in your books (linked, not booked twice)` : ''} · ${jeSkipped} skipped (accounts not found).`);
     setStep('done');
     reload();
   }
