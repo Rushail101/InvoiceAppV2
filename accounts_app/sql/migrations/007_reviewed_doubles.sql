@@ -10,4 +10,8 @@ CREATE TABLE IF NOT EXISTS accounts_erp.reviewed_doubles (
   created_at timestamptz DEFAULT now(),
   UNIQUE (journal_a, journal_b)
 );
+-- Supabase turns row-level security on for new tables; allow the app like integration_settings
+ALTER TABLE accounts_erp.reviewed_doubles ENABLE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS "reviewed_doubles_all" ON accounts_erp.reviewed_doubles;
+CREATE POLICY "reviewed_doubles_all" ON accounts_erp.reviewed_doubles FOR ALL USING (true) WITH CHECK (true);
 GRANT ALL ON accounts_erp.reviewed_doubles TO anon, authenticated, service_role;
