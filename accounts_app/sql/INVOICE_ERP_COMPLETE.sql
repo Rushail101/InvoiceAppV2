@@ -506,6 +506,8 @@ BEGIN
   RETURN pre || fy || sep || (greatest(coalesce(top, 0), 1000) + 1)::text;
 END $$;
 
+ALTER TABLE ops.products ADD COLUMN IF NOT EXISTS converted_from    uuid REFERENCES ops.products(id) ON DELETE SET NULL;
+ALTER TABLE ops.products ADD COLUMN IF NOT EXISTS sample_fee_adjust numeric;
 CREATE OR REPLACE FUNCTION accounts_erp.create_order_proforma(p_order_key text) RETURNS json
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = accounts_erp, ops AS $$
 DECLARE
@@ -513,7 +515,7 @@ DECLARE
   existing accounts_erp.invoices; inv_id uuid; num text; fy text; d date; seq int;
   intra boolean; r record; qty numeric; rate numeric; gst numeric; label text; sizes text;
   taxable numeric; tx numeric; sub numeric := 0; c_tot numeric := 0; s_tot numeric := 0; i_tot numeric := 0;
-  po text; n_lines int := 0;
+  po text; n_lines int := 0; adj numeric := 0; grand numeric;
 BEGIN
   IF NOT accounts_erp.can_bill_orders() THEN RAISE EXCEPTION 'Only the admin or a floor manager can make proformas' USING errcode = 'P0001'; END IF;
   SELECT ops_business_id INTO biz FROM accounts_erp.integration_settings WHERE id = 1;
@@ -601,6 +603,19 @@ BEGIN
   UPDATE accounts_erp.invoices SET subtotal = sub, cgst_amount = c_tot, sgst_amount = s_tot, igst_amount = i_tot,
          tax_amount = c_tot + s_tot + i_tot, total = round(sub + c_tot + s_tot + i_tot)
    WHERE id = inv_id;
+
+  -- A production order made from an approved sample: the sample fee the brand already paid is
+  -- shown as an amount already paid (the GST figures above are not changed).
+  SELECT coalesce(sum(sample_fee_adjust), 0) INTO adj FROM ops.products
+   WHERE accounts_erp.ops_order_key(brand_id, po_number, id) = p_order_key;
+  IF adj > 0 THEN
+    grand := round(sub + c_tot + s_tot + i_tot);
+    UPDATE accounts_erp.invoices
+       SET notes = concat_ws(E'\n', nullif(notes, ''),
+             'Less: sample fee already paid ₹' || to_char(round(adj), 'FM99,99,99,990')
+             || ' → balance payable ₹' || to_char(greatest(grand - round(adj), 0), 'FM99,99,99,990'))
+     WHERE id = inv_id;
+  END IF;
   RETURN json_build_object('id', inv_id, 'number', num, 'total', round(sub + c_tot + s_tot + i_tot), 'existing', false,
                            'missing_rates', EXISTS (SELECT 1 FROM ops.products WHERE accounts_erp.ops_order_key(brand_id, po_number, id) = p_order_key AND coalesce(price_per_piece, 0) = 0));
 END $$;
