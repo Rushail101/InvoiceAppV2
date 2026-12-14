@@ -1,6 +1,7 @@
 import { useState, useMemo, useEffect, useRef } from 'react';
 import { fmt, fmtDate, today, DEFAULT_ACCOUNTS, getFY, fyRange, recentFYs, invoiceDue } from '../lib/constants.js';
-import { saveAccount, saveJournal, deleteJournal, seedAccounts } from '../lib/db.js';
+import { saveAccount, saveJournal, deleteJournal, seedAccounts, repostBankTxnJournal } from '../lib/db.js';
+import { planManualCleanup } from '../lib/manualCleanup.js';
 import { Badge, ModalShell, FG, EmptyState, StatCard, AccountSelect, toast } from '../components/ui.jsx';
 import { findDuplicateJournalEntry, jeAmount } from '../lib/tally.js';
 
@@ -154,8 +155,9 @@ function AccountModal({ onClose, onSave, editData, businesses, activeBiz }) {
 // ─── JOURNAL VOUCHERS ────────────────────────────────────────────────────────
 const SOURCE_LABEL = { manual: 'Manual', bank_import: 'Bank import', expense: 'Expense', reversal: 'Reversal', payment: 'Payment' };
 
-export function JournalView({ journalEntries, journalLines, accounts, businesses, activeBiz, reload, expenses, payments }) {
+export function JournalView({ journalEntries, journalLines, accounts, businesses, activeBiz, reload, expenses, payments, invoices = [], bankTransactions = [], bankAccounts = [] }) {
   const [showModal, setShowModal] = useState(false);
+  const [showCleanup, setShowCleanup] = useState(false);
   const [modalMode, setModalMode] = useState('new'); // 'new' | 'edit' | 'duplicate'
   const [modalEntry, setModalEntry] = useState(null);
   const [expandedId, setExpandedId] = useState(null);
@@ -376,6 +378,7 @@ export function JournalView({ journalEntries, journalLines, accounts, businesses
             {selected.size > 0 && (
               <button className="btn btn-danger btn-sm" onClick={bulkDelete}>Delete Selected ({selected.size})</button>
             )}
+            <button className="btn btn-ghost btn-sm" onClick={() => setShowCleanup(true)} title="Delete manual journal vouchers in bulk, keeping the ones tied to invoices or bills">🧹 Clean up manual JVs</button>
             <button className="btn btn-ghost btn-sm" onClick={exportSummaryCSV} disabled={!filtered.length} title="One row per journal entry">↓ CSV (summary)</button>
             <button className="btn btn-ghost btn-sm" onClick={exportDetailCSV} disabled={!filtered.length} title="One row per ledger line — full audit detail">↓ CSV (all lines)</button>
           </div>
@@ -440,6 +443,11 @@ export function JournalView({ journalEntries, journalLines, accounts, businesses
           </tbody>
         </table>
       </div>
+      {showCleanup && (
+        <ManualCleanupModal onClose={() => setShowCleanup(false)} reload={reload} activeBiz={activeBiz}
+          journalEntries={journalEntries} journalLines={journalLines} accounts={accounts}
+          invoices={invoices} bankTransactions={bankTransactions} bankAccounts={bankAccounts} />
+      )}
       {showModal && (
         <JournalModal
           onClose={() => setShowModal(false)}
@@ -1224,5 +1232,114 @@ export function PLView({ accounts = [], journalLines = [], journalEntries = [], 
         );
       })}
     </div>
+  );
+}
+
+// ─── Clean up manual JVs ──────────────────────────────────────────────────────
+// Preview of every manual journal voucher: the ones tied to an invoice/bill (by number or by
+// using a customer/supplier account) are kept, the rest are ticked for deletion. Bank rows that
+// were booked through a deleted JV are re-booked from the bank import afterwards.
+function ManualCleanupModal({ onClose, reload, activeBiz, journalEntries, journalLines, accounts, invoices, bankTransactions, bankAccounts }) {
+  const plan = useMemo(() => planManualCleanup({ journalEntries, journalLines, accounts, invoices, bankTransactions, bizId: activeBiz || null }),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    []);
+  const [ticked, setTicked] = useState(() => new Set(plan.filter(p => !p.keep).map(p => p.entry.id)));
+  const [tab, setTab] = useState('delete');
+  const [busy, setBusy] = useState(false);
+  const [progress, setProgress] = useState('');
+  const [result, setResult] = useState(null);
+
+  const chosen = plan.filter(p => ticked.has(p.entry.id));
+  const total = chosen.reduce((s, p) => s + p.amount, 0);
+  const bankCount = chosen.reduce((s, p) => s + p.bankRows.length, 0);
+  const revCount = chosen.reduce((s, p) => s + p.reversals.length, 0);
+  const shown = plan.filter(p => tab === 'delete' ? !p.keep : !!p.keep);
+  const toggle = id => setTicked(prev => { const n = new Set(prev); n.has(id) ? n.delete(id) : n.add(id); return n; });
+  const allShownTicked = shown.length > 0 && shown.every(p => ticked.has(p.entry.id));
+  const toggleShown = () => setTicked(prev => { const n = new Set(prev); shown.forEach(p => allShownTicked ? n.delete(p.entry.id) : n.add(p.entry.id)); return n; });
+
+  async function run() {
+    if (!chosen.length) return;
+    if (!confirm(`Delete ${chosen.length} manual journal voucher${chosen.length === 1 ? '' : 's'} (${fmt(total)})${revCount ? ` and ${revCount} reversal${revCount === 1 ? '' : 's'} of them` : ''}?\n\n${bankCount ? `${bankCount} bank row${bankCount === 1 ? '' : 's'} booked through them will be re-booked from the bank import.\n\n` : ''}This can't be undone. Download the CSV from Journal Vouchers first if you want a copy.`)) return;
+    setBusy(true);
+    const failed = []; let deleted = 0;
+    for (const [i, p] of chosen.entries()) {
+      setProgress(`Deleting ${i + 1} of ${chosen.length}…`);
+      try {
+        for (const r of p.reversals) await deleteJournal(r.id);
+        await deleteJournal(p.entry.id);
+        deleted++;
+      } catch (e) { failed.push(`${p.entry.reference || p.entry.description}: ${e.message}`); }
+    }
+    // bank rows whose booking was just deleted get their own entry again
+    let rebooked = 0, linked = 0; const unbooked = [];
+    const rows = chosen.flatMap(p => p.bankRows);
+    for (const [i, t] of rows.entries()) {
+      setProgress(`Re-booking bank rows ${i + 1} of ${rows.length}…`);
+      try {
+        const r = await repostBankTxnJournal({ ...t, matched_journal_id: null }, accounts, bankAccounts);
+        if (r?.matched) linked++; else if (r?.journalId) rebooked++; else unbooked.push(t.reference || t.description);
+      } catch (e) { unbooked.push(`${t.reference || t.description}: ${e.message}`); }
+    }
+    setResult({ deleted, failed, rebooked, linked, unbooked });
+    setProgress(''); setBusy(false);
+    reload();
+  }
+
+  if (result) {
+    return (
+      <ModalShell title="Manual JVs cleaned up" onClose={onClose} foot={<button className="btn btn-primary" onClick={onClose}>Done</button>}>
+        <p style={{ fontSize: 13, lineHeight: 1.7 }}>
+          ✅ Deleted <b>{result.deleted}</b> manual journal voucher{result.deleted === 1 ? '' : 's'}.<br />
+          {(result.rebooked + result.linked + result.unbooked.length) > 0 && <>🏦 Bank rows: {result.rebooked} re-booked from the bank import{result.linked ? `, ${result.linked} linked to another entry for the same money` : ''}.<br /></>}
+          {result.unbooked.length > 0 && <span style={{ color: 'var(--amber)' }}>⚠ {result.unbooked.length} bank row{result.unbooked.length === 1 ? '' : 's'} couldn't be booked automatically; Journal Health lists them to re-post: {result.unbooked.slice(0, 5).join(', ')}<br /></span>}
+          {result.failed.length > 0 && <span style={{ color: 'var(--red)' }}>✗ {result.failed.length} failed: {result.failed.slice(0, 5).join('; ')}</span>}
+        </p>
+      </ModalShell>
+    );
+  }
+
+  return (
+    <ModalShell title="🧹 Clean up manual journal vouchers" onClose={() => !busy && onClose()} size="modal-lg"
+      foot={<>
+        <span style={{ fontSize: 12, color: 'var(--text3)', marginRight: 'auto' }}>{progress || `${chosen.length} ticked · ${fmt(total)}${bankCount ? ` · ${bankCount} bank row${bankCount === 1 ? '' : 's'} to re-book` : ''}`}</span>
+        <button className="btn btn-ghost" onClick={onClose} disabled={busy}>Cancel</button>
+        <button className="btn btn-danger" onClick={run} disabled={busy || !chosen.length}>{busy ? 'Working…' : `Delete ${chosen.length}`}</button>
+      </>}>
+      <p style={{ fontSize: 12, color: 'var(--text2)', lineHeight: 1.6, marginTop: 0 }}>
+        {plan.length} manual journal vouchers. Kept automatically: ones that mention an invoice, proforma or bill number, ones that use a
+        customer/supplier account (Accounts Receivable / Payable), and opening-balance / capital entries. Everything else is ticked; untick anything you want to keep.
+        A ticked JV's reversals are deleted with it, and any bank row it books is re-booked from the bank import.
+      </p>
+      <div style={{ display: 'flex', gap: 6, marginBottom: 10 }}>
+        <button className={`chip ${tab === 'delete' ? 'active' : ''}`} onClick={() => setTab('delete')}>To delete ({plan.filter(p => !p.keep).length})</button>
+        <button className={`chip ${tab === 'keep' ? 'active' : ''}`} onClick={() => setTab('keep')}>Kept ({plan.filter(p => p.keep).length})</button>
+      </div>
+      <div className="table-wrap" style={{ maxHeight: '52vh', overflow: 'auto' }}>
+        <table>
+          <thead><tr>
+            <th style={{ width: 28 }}><input type="checkbox" checked={allShownTicked} onChange={toggleShown} disabled={busy || !shown.length} /></th>
+            <th>Date</th><th>JV</th><th>Description · accounts</th><th className="r">Amount</th><th>{tab === 'delete' ? 'Note' : 'Why kept'}</th>
+          </tr></thead>
+          <tbody>
+            {shown.length === 0 && <tr><td colSpan={6} style={{ textAlign: 'center', color: 'var(--text3)', padding: 18 }}>Nothing here.</td></tr>}
+            {shown.map(p => (
+              <tr key={p.entry.id} style={{ opacity: ticked.has(p.entry.id) ? 1 : 0.55 }}>
+                <td><input type="checkbox" checked={ticked.has(p.entry.id)} onChange={() => toggle(p.entry.id)} disabled={busy} /></td>
+                <td className="mono" style={{ fontSize: 11, whiteSpace: 'nowrap' }}>{fmtDate(p.entry.entry_date)}</td>
+                <td className="mono" style={{ fontSize: 11 }}>{p.entry.reference || '—'}</td>
+                <td style={{ fontSize: 11.5 }}>{p.entry.description}<div style={{ color: 'var(--text3)', fontSize: 10.5 }}>{p.names.join(' · ')}</div></td>
+                <td className="r mono" style={{ fontSize: 11.5 }}>{fmt(p.amount)}</td>
+                <td style={{ fontSize: 10.5, color: 'var(--text3)' }}>
+                  {p.keep && <div style={{ color: 'var(--green)' }}>{p.keep}</div>}
+                  {p.bankRows.length > 0 && <div style={{ color: '#5ca0ff' }}>🏦 books bank row {p.bankRows.map(t => t.reference || fmtDate(t.txn_date)).join(', ')}{ticked.has(p.entry.id) ? ': will be re-booked' : ''}</div>}
+                  {p.reversals.length > 0 && <div>↩ has {p.reversals.length} reversal{p.reversals.length === 1 ? '' : 's'}{ticked.has(p.entry.id) ? ' (deleted too)' : ''}</div>}
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+    </ModalShell>
   );
 }
