@@ -1240,10 +1240,13 @@ export function PLView({ accounts = [], journalLines = [], journalEntries = [], 
 // using a customer/supplier account) are kept, the rest are ticked for deletion. Bank rows that
 // were booked through a deleted JV are re-booked from the bank import afterwards.
 function ManualCleanupModal({ onClose, reload, activeBiz, journalEntries, journalLines, accounts, invoices, bankTransactions, bankAccounts }) {
-  const plan = useMemo(() => planManualCleanup({ journalEntries, journalLines, accounts, invoices, bankTransactions, bizId: activeBiz || null }),
+  const [expensesOnly, setExpensesOnly] = useState(true);
+  const plan = useMemo(() => planManualCleanup({ journalEntries, journalLines, accounts, invoices, bankTransactions, bizId: activeBiz || null, expensesOnly }),
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    []);
+    [expensesOnly]);
   const [ticked, setTicked] = useState(() => new Set(plan.filter(p => !p.keep).map(p => p.entry.id)));
+  // switching the option re-sorts the lists, so start the ticks fresh from the new plan
+  useEffect(() => { setTicked(new Set(plan.filter(p => !p.keep).map(p => p.entry.id))); }, [plan]);
   const [tab, setTab] = useState('delete');
   const [busy, setBusy] = useState(false);
   const [progress, setProgress] = useState('');
@@ -1311,6 +1314,10 @@ function ManualCleanupModal({ onClose, reload, activeBiz, journalEntries, journa
         customer/supplier account (Accounts Receivable / Payable), and opening-balance / capital entries. Everything else is ticked; untick anything you want to keep.
         A ticked JV's reversals are deleted with it, and any bank row it books is re-booked from the bank import.
       </p>
+      <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 12.5, margin: '0 0 12px', cursor: 'pointer' }}>
+        <input type="checkbox" checked={expensesOnly} onChange={e => setExpensesOnly(e.target.checked)} disabled={busy} />
+        <span><b>Only delete expenses and money going out</b> <span style={{ color: 'var(--text3)' }}>(keep income, sales and money received)</span></span>
+      </label>
       <div style={{ display: 'flex', gap: 6, marginBottom: 10 }}>
         <button className={`chip ${tab === 'delete' ? 'active' : ''}`} onClick={() => setTab('delete')}>To delete ({plan.filter(p => !p.keep).length})</button>
         <button className={`chip ${tab === 'keep' ? 'active' : ''}`} onClick={() => setTab('keep')}>Kept ({plan.filter(p => p.keep).length})</button>

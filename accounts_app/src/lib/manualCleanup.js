@@ -1,3 +1,4 @@
+import { bankLedgerIds } from './bankMatch.js';
 // manualCleanup.js — plan for removing manual journal vouchers in bulk.
 //
 // A manual JV has no stored link to an invoice or bill, so "linked" is worked out from clues.
@@ -6,6 +7,8 @@
 //     narration or a line's narration), e.g. "26-27/1051", "SF/2026/778", "Inv 1051"
 //   • it uses a customer or supplier account (Accounts Receivable / Payable, debtors / creditors)
 //   • it is an opening balance or a capital / equity entry (safety; you can still tick it)
+// With expensesOnly (the default) income, sales and money-received JVs are kept too, so only
+// expenses and money paid out are planned for deletion.
 // Everything else is planned for deletion; you can untick any of them.
 // Reversals of a deleted JV are deleted with it, so they don't leave a one-sided entry behind.
 // Bank rows booked through a deleted JV are re-booked from the bank import afterwards.
@@ -15,6 +18,30 @@ const EQUITY_ACCT = /opening|capital|equity|retained|reserves?/i;
 const OPENING_TEXT = /opening\s*bal|\bopening\b|capital\s*(introduced|contribution|infused)/i;
 
 export const isManual = e => !e.source || e.source === 'manual';
+
+// Which way a JV moves money:
+//   'in'  — money received or income/sales booked (Dr Bank/Cash, or Cr an income account)
+//   'out' — an expense or money paid out (Dr an expense account, or Cr Bank/Cash)
+//   'other' — neither (transfers, adjustments)
+const CASH_ACCT = /\bcash\b|petty/i;
+function moneyKind(lines, acct, bankIds) {
+  let incomeCr = false, expenseDr = false, moneyDr = false, moneyCr = false;
+  for (const l of lines) {
+    const a = acct[l.account_id];
+    if (!a) continue;
+    const money = bankIds.has(a.id) || (CASH_ACCT.test(a.name) && (!a.group || a.group === 'asset'));
+    if (l.type === 'credit' && a.group === 'income') incomeCr = true;
+    if (l.type === 'debit' && a.group === 'expense') expenseDr = true;
+    if (l.type === 'debit' && money) moneyDr = true;
+    if (l.type === 'credit' && money) moneyCr = true;
+  }
+  if (incomeCr) return 'in';                    // sales / other income
+  if (expenseDr) return 'out';                  // an expense
+  if (moneyDr && moneyCr) return 'other';       // bank ↔ cash transfer
+  if (moneyDr) return 'in';                     // money received (refund, loan in…)
+  if (moneyCr) return 'out';                    // money paid out (GST, advance…)
+  return 'other';
+}
 
 // "26-27/1051" → ["26-27/1051", tail "1051"];  "PI/26-27/1001" → [..., "1001"]
 function invoiceTokens(invoices) {
@@ -45,7 +72,8 @@ function mentionedInvoice(text, tok) {
   return null;
 }
 
-export function planManualCleanup({ journalEntries, journalLines, accounts, invoices = [], bankTransactions = [], bizId = null }) {
+export function planManualCleanup({ journalEntries, journalLines, accounts, invoices = [], bankTransactions = [], bizId = null, expensesOnly = true }) {
+  const bankIds = bankLedgerIds(accounts, bizId);
   const inBiz = e => !bizId || e.business_id === bizId;
   const acct = Object.fromEntries(accounts.map(a => [a.id, a]));
   const linesBy = {};
@@ -66,7 +94,10 @@ export function planManualCleanup({ journalEntries, journalLines, accounts, invo
     if (inv) keep = `Mentions ${inv}`;
     else if (names.some(n => PARTY_ACCT.test(n))) keep = `Uses ${names.find(n => PARTY_ACCT.test(n))}`;
     else if (OPENING_TEXT.test(text) || names.some(n => EQUITY_ACCT.test(n))) keep = 'Opening balance / capital entry';
-    return { entry: e, lines, names, amount: Math.round(amount * 100) / 100, keep,
+    const kind = moneyKind(lines, acct, bankIds);
+    if (!keep && expensesOnly && kind === 'in') keep = 'Income / money received';
+    if (!keep && expensesOnly && kind === 'other') keep = 'Not an expense (transfer / adjustment)';
+    return { entry: e, lines, names, kind, amount: Math.round(amount * 100) / 100, keep,
       reversals: reversalsOf[e.id] || [], bankRows: bankRowsBy[e.id] || [] };
   }).sort((a, b) => String(b.entry.entry_date).localeCompare(String(a.entry.entry_date)));
 }
