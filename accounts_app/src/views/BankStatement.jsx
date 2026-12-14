@@ -15,6 +15,7 @@ import { BankView } from './Operations.jsx';
 import { parseICICIXls, parseICICIPdf } from './BankImport.jsx';
 import { saveBankTxnsHeldBulk, setBankTxnGroup, postHeldBankTxn, postSplitBankTxn, dismissBankCredit, updateBankTxn, deleteBankTxn } from '../lib/db.js';
 import { bankLedgerIds } from '../lib/bankMatch.js';
+import { suggestGroups } from '../lib/bankLearn.js';
 import { EPS, buildCoverage, creditRemaining, filterNewRows, txnDate, journalKeys, normName } from '../lib/bankLinks.js';
 
 const CATEGORIES = [
@@ -66,6 +67,7 @@ function GroupedTab({ bankAccounts, bankTransactions = [], parties = [], invoice
   const [busy, setBusy] = useState('');
   const [split, setSplit] = useState(null);                  // { txn, bizId } being split across accounts
   const [editing, setEditing] = useState(null);              // { txn, status } being edited
+  const [suggestOpen, setSuggestOpen] = useState(false);     // false | 'button' | 'import'
 
   const scopedAccts = useMemo(() => bankAccounts.filter(b => !activeBiz || b.business_id === activeBiz), [bankAccounts, activeBiz]);
   const acctById = useMemo(() => new Map(bankAccounts.map(b => [b.id, b])), [bankAccounts]);
@@ -119,6 +121,7 @@ function GroupedTab({ bankAccounts, bankTransactions = [], parties = [], invoice
     (nameFilter === 'all' || (nameFilter === 'named') === g.named) &&
     (!q || g.name.toLowerCase().includes(q) || g.txns.some(t => `${t.description} ${t.reference} ${t.amount}`.toLowerCase().includes(q))));
   const pendingTotal = groups.reduce((s, g) => s + g.pending.length, 0);
+  const suggestions = useMemo(() => suggestGroups(txns, { isPending: t => statusOf(t) === 'pending', normName }), [txns, cov, keys]); // eslint-disable-line react-hooks/exhaustive-deps
   const namedNames = useMemo(() => [...new Set([...txns.map(t => (t.group_name || '').trim()).filter(Boolean), ...parties.map(p => p.name)])].sort(), [txns, parties]);
 
   const bizOf = g => acctById.get(g.txns[0]?.bank_account_id)?.business_id || activeBiz;
@@ -194,6 +197,10 @@ function GroupedTab({ bankAccounts, bankTransactions = [], parties = [], invoice
       </div>
       <div className="filter-bar">
         <button className="btn btn-primary" onClick={() => setImportOpen(true)} disabled={!scopedAccts.length}>⬆ Import statement</button>
+        <button className="btn btn-ghost" disabled={!suggestions.length} onClick={() => setSuggestOpen('button')}
+          title={suggestions.length ? 'Unnamed rows that look like payees you have already grouped' : 'Nothing to suggest — name a few rows first, then new ones from the same payee show up here'}>
+          🪄 Suggest groups{suggestions.length ? ` (${suggestions.length})` : ''}
+        </button>
         <input placeholder="Search name or narration…" value={search} onChange={e => setSearch(e.target.value)} style={{ ...fld, minWidth: 240 }} />
         <select value={nameFilter} onChange={e => setNameFilter(e.target.value)} style={fld}>
           <option value="all">All cards</option><option value="unnamed">Unnamed only</option><option value="named">Named groups only</option>
@@ -313,13 +320,25 @@ function GroupedTab({ bankAccounts, bankTransactions = [], parties = [], invoice
 
       {editing && <EditTxnModal txn={editing.txn} locked={editing.status !== 'pending' && editing.status !== 'ignored'} names={namedNames}
         onClose={() => setEditing(null)} onSave={async patch => { await updateBankTxn(editing.txn.id, patch); setEditing(null); setOv({}); await reload(); }} />}
+      {suggestOpen && suggestions.length > 0 && <SuggestModal list={suggestions} afterImport={suggestOpen === 'import'} names={namedNames}
+        onClose={() => setSuggestOpen(false)}
+        onApply={async picks => {
+          const by = new Map();
+          for (const p of picks) { const k = `${p.group}\u0000${p.category || ''}`; (by.get(k) || by.set(k, { name: p.group, category: p.category, ids: [] }).get(k)).ids.push(p.txn.id); }
+          for (const b of by.values()) {
+            await setBankTxnGroup(b.ids, b.category ? { name: b.name, category: b.category } : { name: b.name });
+            patchLocal(b.ids, b.category ? { group_name: b.name, group_category: b.category } : { group_name: b.name });
+          }
+          setSuggestOpen(false);
+          await reload();
+        }} />}
       {split && <SplitModal txn={split.txn} accounts={accounts.filter(a => a.business_id === split.bizId)} onClose={() => setSplit(null)}
         onSave={async (bankName, parts) => {
           const res = await postSplitBankTxn(split.txn, bankName, parts, accounts, split.bizId);
           setSplit(null); await reload();
           if (res.matched) alert(`This bank row was already in your books (${res.matchedRef || 'existing entry'}), so it was linked to that instead of booked again.`);
         }} />}
-      {importOpen && <ImportModal accts={scopedAccts} existing={bankTransactions} onClose={() => setImportOpen(false)} onDone={async () => { setImportOpen(false); await reload(); }} />}
+      {importOpen && <ImportModal accts={scopedAccts} existing={bankTransactions} onClose={() => setImportOpen(false)} onDone={async () => { setImportOpen(false); await reload(); setSuggestOpen('import'); }} />}
     </div>
   );
 }
@@ -484,6 +503,57 @@ function EditTxnModal({ txn, locked, names, onClose, onSave }) {
         <div style={{ ...dim, marginTop: 4 }}>Wrong group? Type the right name, or clear it to make it its own card.</div>
       </div>
       {locked && <p style={{ ...dim, marginTop: 10, color: 'var(--amber)' }}>This one is already in your books or linked, so date, amount and in/out are locked. To change them, delete it and add it again.</p>}
+      {err && <p className="err-msg">{err}</p>}
+    </ModalShell>
+  );
+}
+
+// The rows the app thinks belong to groups you already made. You tick what's right; only those are named.
+function SuggestModal({ list, afterImport, names, onClose, onApply }) {
+  const [rows, setRows] = useState(() => list.map(s => ({ ...s, on: s.level === 'strong' })));
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState('');
+  const picked = rows.filter(r => r.on && r.group.trim());
+  const groupsHit = new Set(picked.map(r => r.group.trim().toLowerCase())).size;
+  const setRow = (i, patch) => setRows(rs => rs.map((r, j) => j === i ? { ...r, ...patch } : r));
+  const allOn = rows.every(r => r.on);
+  async function apply() {
+    setBusy(true); setErr('');
+    try { await onApply(picked.map(r => ({ ...r, group: r.group.trim() }))); } catch (e) { setErr(e.message || String(e)); setBusy(false); }
+  }
+  const catWord = { customer: 'Customer', vendor: 'Vendor', staff: 'Staff', owner: 'Owner', loan: 'Loan', utility: 'Utility / Rent', transport: 'Transport', tax: 'Tax', other: 'Other' };
+  return (
+    <ModalShell size="modal-xl" title={afterImport ? `🪄 ${list.length} new row${list.length === 1 ? '' : 's'} look like payees you know` : '🪄 Suggested groups'} onClose={onClose}
+      foot={<><button className="btn btn-ghost" onClick={onClose}>Not now</button>
+        <button className="btn btn-primary" disabled={busy || !picked.length} onClick={apply}>{busy ? 'Saving…' : `Group ${picked.length} row${picked.length === 1 ? '' : 's'}${groupsHit ? ` into ${groupsHit} group${groupsHit === 1 ? '' : 's'}` : ''}`}</button></>}>
+      <p style={{ ...dim, marginBottom: 10 }}>
+        Matched from rows you've already named: same UPI ID or the same name in the narration. Nothing changes until you press the button.
+        Rows only marked <span style={{ color: 'var(--amber)' }}>similar</span> start unticked; check them first. Grouping only names them; you still post them from the card.
+      </p>
+      <div className="table-wrap" style={{ maxHeight: '55vh', overflow: 'auto', margin: 0 }}>
+        <table>
+          <thead><tr>
+            <th style={{ width: 28 }}><input type="checkbox" aria-label="Tick all" checked={allOn} onChange={e => setRows(rs => rs.map(r => ({ ...r, on: e.target.checked })))} /></th>
+            <th>Date</th><th>Narration</th><th className="r">Amount</th><th>Group</th><th>Why</th>
+          </tr></thead>
+          <tbody>
+            {rows.map((r, i) => (
+              <tr key={r.txn.id} style={{ opacity: r.on ? 1 : 0.6 }}>
+                <td><input type="checkbox" aria-label={`Use suggestion ${i + 1}`} checked={r.on} onChange={e => setRow(i, { on: e.target.checked })} /></td>
+                <td className="mono" style={{ fontSize: 11, color: 'var(--text3)', whiteSpace: 'nowrap' }}>{fmtDate(txnDate(r.txn))}</td>
+                <td style={{ fontSize: 11.5, maxWidth: 300, overflowWrap: 'anywhere' }}>{r.txn.description}</td>
+                <td className="r mono" style={{ color: r.txn.type === 'debit' ? 'var(--red)' : 'var(--green)', whiteSpace: 'nowrap' }}>{r.txn.type === 'debit' ? '−' : '+'}{fmt(r.txn.amount)}</td>
+                <td>
+                  <input aria-label={`Group ${i + 1}`} list="bank-suggest-names" value={r.group} onChange={e => setRow(i, { group: e.target.value })} style={{ ...fld, width: 150, padding: '4px 8px', fontSize: 12 }} />
+                  {r.category && <div style={{ ...dim, marginTop: 2 }}>{catWord[r.category] || r.category}</div>}
+                </td>
+                <td style={{ fontSize: 11, color: r.level === 'strong' ? 'var(--green)' : 'var(--amber)' }}>{r.level === 'strong' ? '✓ ' : '≈ '}{r.why}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+      <datalist id="bank-suggest-names">{names.map(n => <option key={n} value={n} />)}</datalist>
       {err && <p className="err-msg">{err}</p>}
     </ModalShell>
   );
