@@ -68,6 +68,8 @@ function GroupedTab({ bankAccounts, bankTransactions = [], parties = [], invoice
   const [split, setSplit] = useState(null);                  // { txn, bizId } being split across accounts
   const [editing, setEditing] = useState(null);              // { txn, status } being edited
   const [suggestOpen, setSuggestOpen] = useState(false);     // false | 'button' | 'import'
+  const PAGE = 50;
+  const [limit, setLimit] = useState(PAGE);                 // cards drawn; more on 'Show more'
 
   const scopedAccts = useMemo(() => bankAccounts.filter(b => !activeBiz || b.business_id === activeBiz), [bankAccounts, activeBiz]);
   const acctById = useMemo(() => new Map(bankAccounts.map(b => [b.id, b])), [bankAccounts]);
@@ -121,6 +123,9 @@ function GroupedTab({ bankAccounts, bankTransactions = [], parties = [], invoice
     (nameFilter === 'all' || (nameFilter === 'named') === g.named) &&
     (!q || g.name.toLowerCase().includes(q) || g.txns.some(t => `${t.description} ${t.reference} ${t.amount}`.toLowerCase().includes(q))));
   const pendingTotal = groups.reduce((s, g) => s + g.pending.length, 0);
+  const filterKey = `${q}|${pendingOnly}|${nameFilter}`;
+  const lastFilter = useRef(filterKey);
+  if (lastFilter.current !== filterKey) { lastFilter.current = filterKey; if (limit !== PAGE) setLimit(PAGE); }
   const suggestions = useMemo(() => suggestGroups(txns, { isPending: t => statusOf(t) === 'pending', normName }), [txns, cov, keys]); // eslint-disable-line react-hooks/exhaustive-deps
   const namedNames = useMemo(() => [...new Set([...txns.map(t => (t.group_name || '').trim()).filter(Boolean), ...parties.map(p => p.name)])].sort(), [txns, parties]);
 
@@ -216,7 +221,7 @@ function GroupedTab({ bankAccounts, bankTransactions = [], parties = [], invoice
       {!scopedAccts.length && <EmptyState icon="🏦" message="No bank account yet" sub="Add one in the Ledger tab, then import a statement here." />}
 
       <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-        {shown.map(g => {
+        {shown.slice(0, limit).map(g => {
           const isOpen = open.has(g.key);
           const showPost = g.category && !INVOICE_CATS.has(g.category);
           const bizAccts = showPost ? accounts.filter(a => a.business_id === bizOf(g)) : [];
@@ -314,6 +319,11 @@ function GroupedTab({ bankAccounts, bankTransactions = [], parties = [], invoice
             </div>
           );
         })}
+        {shown.length > limit && (
+          <button className="btn btn-ghost" style={{ alignSelf: 'center' }} onClick={() => setLimit(l => l + PAGE * 2)}>
+            Show more ({shown.length - limit} more card{shown.length - limit === 1 ? '' : 's'})
+          </button>
+        )}
         {shown.length === 0 && scopedAccts.length > 0 && <EmptyState icon="✅" message={txns.length ? 'Nothing to show' : 'No bank transactions yet'} sub={txns.length ? 'Untick “Only rows still waiting” or change the filter to see more.' : 'Use “Import statement” to bring in a bank statement.'} />}
       </div>
       <datalist id="bank-group-names">{namedNames.map(n => <option key={n} value={n} />)}</datalist>

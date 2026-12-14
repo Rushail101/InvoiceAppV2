@@ -85,8 +85,12 @@ export function findBookedTwice({ journalEntries, journalLines, accounts, bankTr
     const imports = rows.filter(e => e.source === 'bank_import').sort((a, b) => String(a.entry_date).localeCompare(String(b.entry_date)));
     const own = rows.filter(e => e.source !== 'bank_import' && !claimed.has(e.id));
     const used = new Set();
+    const ownByAmt = new Map();   // amount in paise -> entries, so each import only looks at same-amount entries
+    for (const e of own) { const k = Math.round(e.move * 100); (ownByAmt.get(k) || ownByAmt.set(k, []).get(k)).push(e); }
     for (const bi of imports) {
-      const cands = own.filter(e => !used.has(e.id) && Math.abs(e.move - bi.move) < 0.01 && days(e.entry_date, bi.entry_date) <= MATCH_DAYS);
+      const k = Math.round(bi.move * 100);
+      const near = [...(ownByAmt.get(k - 1) || []), ...(ownByAmt.get(k) || []), ...(ownByAmt.get(k + 1) || [])];
+      const cands = near.filter(e => !used.has(e.id) && Math.abs(e.move - bi.move) < 0.01 && days(e.entry_date, bi.entry_date) <= MATCH_DAYS);
       if (!cands.length) continue;
       const m = pick(cands, bi.entry_date, bi.names);
       used.add(m.id);
@@ -95,8 +99,10 @@ export function findBookedTwice({ journalEntries, journalLines, accounts, bankTr
     // your own entries that look like the same payment typed twice (same day, same amount, same direction)
     const seen = new Set();
     const ownAll = rows.filter(e => e.source !== 'bank_import');
-    for (const a of ownAll) for (const b of ownAll) {
-      if (a.id >= b.id || a.entry_date !== b.entry_date || Math.abs(a.move - b.move) >= 0.01) continue;
+    const buckets = new Map();   // same day + same amount (to the paisa) + same direction
+    for (const e of ownAll) { const k = `${e.entry_date}|${Math.round(e.move * 100)}`; (buckets.get(k) || buckets.set(k, []).get(k)).push(e); }
+    for (const list of buckets.values()) for (const a of list) for (const b of list) {
+      if (a.id >= b.id || Math.abs(a.move - b.move) >= 0.01) continue;
       const k = [a.id, b.id].join('|');
       if (seen.has(k) || reviewed.has(pairKey(a.id, b.id))) continue;
       seen.add(k);

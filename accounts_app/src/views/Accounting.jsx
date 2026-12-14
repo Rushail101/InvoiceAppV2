@@ -166,6 +166,11 @@ export function JournalView({ journalEntries, journalLines, accounts, businesses
   const [dateTo, setDateTo] = useState('');
   const [sourceFilter, setSourceFilter] = useState('');
   const [selected, setSelected] = useState(() => new Set());
+  const JV_PAGE = 200;
+  const [limit, setLimit] = useState(JV_PAGE);               // rows drawn; the rest on 'Show more'
+  const jvFilterKey = `${search}|${dateFrom}|${dateTo}|${sourceFilter}`;
+  const lastJvFilter = useRef(jvFilterKey);
+  if (lastJvFilter.current !== jvFilterKey) { lastJvFilter.current = jvFilterKey; if (limit !== JV_PAGE) setLimit(JV_PAGE); }
 
   const bizFiltered = activeBiz ? journalEntries.filter(j => j.business_id === activeBiz) : journalEntries;
 
@@ -394,7 +399,7 @@ export function JournalView({ journalEntries, journalLines, accounts, businesses
             <th>Date</th><th>Reference</th><th>Source</th><th>Description</th><th className="r">Debit</th><th className="r">Credit</th><th>Actions</th>
           </tr></thead>
           <tbody>
-            {filtered.map(j => {
+            {filtered.slice(0, limit).map(j => {
               const lines = linesByJournal[j.id] || [];
               const totalDr = lines.filter(l => l.type === 'debit').reduce((s, l) => s + Number(l.amount), 0);
               const totalCr = lines.filter(l => l.type === 'credit').reduce((s, l) => s + Number(l.amount), 0);
@@ -440,6 +445,11 @@ export function JournalView({ journalEntries, journalLines, accounts, businesses
               );
             })}
             {filtered.length === 0 && <tr><td colSpan={8}><EmptyState icon="📋" message="No journal entries" sub={bizFiltered.length ? 'No entries match your filters' : 'Post manual double-entry transactions here'} /></td></tr>}
+            {filtered.length > limit && (
+              <tr><td colSpan={8} style={{ textAlign: 'center', padding: 12 }}>
+                <button className="btn btn-ghost btn-sm" onClick={() => setLimit(l => l + JV_PAGE * 2)}>Show more ({filtered.length - limit} older entr{filtered.length - limit === 1 ? 'y' : 'ies'})</button>
+              </td></tr>
+            )}
           </tbody>
         </table>
       </div>

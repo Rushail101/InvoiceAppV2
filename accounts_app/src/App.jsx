@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback, useRef } from 'react';
+import { useState, useEffect, useCallback, useRef, useMemo } from 'react';
 import { createClient } from '@supabase/supabase-js';
 import { FONTS, CSS, today, getFY, fyRange, invoiceDue, isOverdue } from './lib/constants.js';
 import { initSupabase, loadCore, loadHeavy, saveBusiness } from './lib/db.js';
@@ -825,11 +825,10 @@ export default function App() {
     const first = !coreLoaded.current;
     if (first) setCoreLoading(true); else setRefreshing(true);
     try {
-      const [core] = await Promise.all([
-        loadCore(),
-        ...Object.keys(heavyRequested.current).map(g => loadGroup(g)),
-      ]);
-      setData(d => ({ ...d, ...core }));
+      const groups = Object.keys(heavyRequested.current);
+      const [core, ...parts] = await Promise.all([loadCore(), ...groups.map(g => loadHeavy(g))]);
+      setData(d => Object.assign({ ...d, ...core }, ...parts));
+      setHeavyReady(r => { const n = { ...r }; groups.forEach(g => { n[g] = true; }); return n; });
       coreLoaded.current = true;
       const { data: integ, error: integErr } = await client.from('integration_settings').select('ops_business_id').eq('id', 1).maybeSingle();
       setOpsBizId(integErr ? null : (integ?.ops_business_id || null));
@@ -869,14 +868,25 @@ export default function App() {
     setAuthed(false);
   }
 
+  // Filter to Needle Point only when the data changes, not on every keystroke / click. Screens
+  // keep the same arrays between renders, so their own calculations don't re-run for nothing.
+  const home = useMemo(() => pickHomeBusiness(data.businesses, opsBizId), [data.businesses, opsBizId]);
+  const scoped = useMemo(() => scopeToBusiness(data, home), [data, home]);
+  const overdueCount = useMemo(() => {
+    const pays = {}, cns = {};
+    scoped.payments.forEach(p => { (pays[p.invoice_id] ||= []).push(p); });
+    scoped.creditNotes.forEach(c => { (cns[c.invoice_id] ||= []).push(c); });
+    return scoped.invoices.filter(i => i.type === 'sale' && (!home || i.business_id === home.id)
+      && isOverdue(i, invoiceDue(i, pays[i.id] || [], cns[i.id] || []))).length;
+  }, [scoped, home]);
+
   if (!authed) return <><style>{FONTS}{CSS}</style><LoginScreen onLogin={handleLogin} client={client} /></>;
 
-  const home = pickHomeBusiness(data.businesses, opsBizId);
   const activeBiz = home?.id || '';
   const hiddenBusinesses = home ? data.businesses.length - 1 : 0;
   const { businesses, invoices, parties, expenses, payments,
     accounts, journalEntries, journalLines, creditNotes, debitNotes,
-    bankAccounts, bankTransactions, items, challans, invoiceItems, bankLinks, bankLinksReady, bankLinksError, reviewedDoubles, reviewedDoublesReady } = scopeToBusiness(data, home);
+    bankAccounts, bankTransactions, items, challans, invoiceItems, bankLinks, bankLinksReady, bankLinksError, reviewedDoubles, reviewedDoublesReady } = scoped;
 
   // true while the first load runs, or while this screen's big tables are still being fetched
   const loading = (dbConfigured && !coreReady) || coreLoading || !viewNeeds.every(g => heavyReady[g]);
@@ -886,13 +896,6 @@ export default function App() {
   // Sidebar: search filters across every group; a red count marks overdue invoices.
   const q = navQuery.trim().toLowerCase();
   const navMatch = n => !q || n.label.toLowerCase().includes(q) || (n.group || '').toLowerCase().includes(q) || (n.keys || '').includes(q);
-  const overdueCount = (() => {
-    const pays = {}, cns = {};
-    payments.forEach(p => { (pays[p.invoice_id] ||= []).push(p); });
-    creditNotes.forEach(c => { (cns[c.invoice_id] ||= []).push(c); });
-    return invoices.filter(i => i.type === 'sale' && (!activeBiz || i.business_id === activeBiz)
-      && isOverdue(i, invoiceDue(i, pays[i.id] || [], cns[i.id] || []))).length;
-  })();
   const navBtn = n => (
     <button key={n.id} className={`nav-item${view === n.id ? ' active' : ''}`} aria-current={view === n.id ? 'page' : undefined}
       onClick={() => { setView(n.id); setMobileNavOpen(false); setNavQuery(''); }}>

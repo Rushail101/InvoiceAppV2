@@ -16,12 +16,43 @@ import { CATEGORY_ACCOUNT_MAP } from './db.js';
 const AMT_TOL = 0.5; // paise/rounding tolerance
 const AUTO_IMPORT_NOTE = 'Auto-imported from bank statement';
 
+// Lookups built once per loaded set of entries / lines (and reused until the data changes), so
+// checking thousands of expenses doesn't scan every journal line for each one.
+const IDX = new WeakMap();   // journalLines -> WeakMap(journalEntries -> index)
+function indexOf(journalEntries, journalLines) {
+  let inner = IDX.get(journalLines);
+  if (!inner) { inner = new WeakMap(); IDX.set(journalLines, inner); }
+  let ix = inner.get(journalEntries);
+  if (ix) return ix;
+  const debit = new Map(), debitAccts = new Map(), bySource = new Map(), byDate = new Map();
+  for (const l of journalLines) {
+    if (l.type !== 'debit') continue;
+    debit.set(l.journal_id, (debit.get(l.journal_id) || 0) + Number(l.amount));
+    (debitAccts.get(l.journal_id) || debitAccts.set(l.journal_id, []).get(l.journal_id)).push(l.account_id);
+  }
+  for (const j of journalEntries) {
+    const k = `${j.source}:${j.source_id}`;
+    if (!bySource.has(k)) bySource.set(k, j);
+    (byDate.get(j.entry_date) || byDate.set(j.entry_date, []).get(j.entry_date)).push(j);
+  }
+  ix = { debit, debitAccts, bySource, byDate };
+  inner.set(journalEntries, ix);
+  return ix;
+}
+const LINES_IDX = new WeakMap();   // journalLines -> Map(journal_id -> debit total), for one-off jeAmount calls
+function debitTotals(journalLines) {
+  let m = LINES_IDX.get(journalLines);
+  if (m) return m;
+  m = new Map();
+  for (const l of journalLines) if (l.type === 'debit') m.set(l.journal_id, (m.get(l.journal_id) || 0) + Number(l.amount));
+  LINES_IDX.set(journalLines, m);
+  return m;
+}
+
 // A journal entry is always balanced (debit total === credit total), so
 // summing either side gives the entry's amount.
 export function jeAmount(je, journalLines) {
-  return journalLines
-    .filter(l => l.journal_id === je.id && l.type === 'debit')
-    .reduce((s, l) => s + Number(l.amount), 0);
+  return debitTotals(journalLines).get(je.id) || 0;
 }
 
 function compare(recordDate, recordAmount, je, journalLines, via) {
@@ -37,8 +68,16 @@ function compare(recordDate, recordAmount, je, journalLines, via) {
   return { status: 'mismatch', reason: parts.join(' · '), journal: je, via };
 }
 
+const ACCT_NAMES = new WeakMap();   // accounts -> Map(id -> lower-case name)
+function acctNames(accounts) {
+  let m = ACCT_NAMES.get(accounts);
+  if (!m) { m = new Map(accounts.map(a => [a.id, String(a.name || '').toLowerCase()])); ACCT_NAMES.set(accounts, m); }
+  return m;
+}
+
 export function tallyExpense(expense, journalEntries, journalLines, accounts = []) {
-  const je = journalEntries.find(j => j.source === 'expense' && j.source_id === expense.id);
+  const ix = indexOf(journalEntries, journalLines);
+  const je = ix.bySource.get(`expense:${expense.id}`);
   if (je) return compare(expense.expense_date, expense.amount, je, journalLines, 'expense');
 
   // No journal entry formally linked to this expense (source_id match).
@@ -49,13 +88,10 @@ export function tallyExpense(expense, journalEntries, journalLines, accounts = [
   // debit line on the account this expense's category would normally post
   // to is a strong enough match to not call it "missing".
   const acctKey = (CATEGORY_ACCOUNT_MAP[expense.category] || 'Miscellaneous').toLowerCase();
-  const candidate = journalEntries.find(j => {
-    if (j.entry_date !== expense.expense_date) return false;
-    if (Math.abs(jeAmount(j, journalLines) - Number(expense.amount)) > AMT_TOL) return false;
-    return journalLines.some(l =>
-      l.journal_id === j.id && l.type === 'debit' &&
-      accounts.find(a => a.id === l.account_id)?.name?.toLowerCase().includes(acctKey)
-    );
+  const names = acctNames(accounts);
+  const candidate = (ix.byDate.get(expense.expense_date) || []).find(j => {
+    if (Math.abs((ix.debit.get(j.id) || 0) - Number(expense.amount)) > AMT_TOL) return false;
+    return (ix.debitAccts.get(j.id) || []).some(id => (names.get(id) || '').includes(acctKey));
   });
   if (candidate) return { status: 'matched', journal: candidate, via: 'manual_journal' };
 
@@ -63,7 +99,8 @@ export function tallyExpense(expense, journalEntries, journalLines, accounts = [
 }
 
 export function tallyPayment(payment, journalEntries, journalLines) {
-  const je = journalEntries.find(j => j.source === 'payment' && j.source_id === payment.id);
+  const ix = indexOf(journalEntries, journalLines);
+  const je = ix.bySource.get(`payment:${payment.id}`);
   if (je) return compare(payment.payment_date, payment.amount, je, journalLines, 'payment');
 
   // Bank-imported payments deliberately never get their own journal entry
@@ -72,10 +109,9 @@ export function tallyPayment(payment, journalEntries, journalLines) {
   // Fall back to matching by date + amount against those so these don't
   // show up as false "missing" every time.
   if (payment.notes === AUTO_IMPORT_NOTE) {
-    const candidate = journalEntries.find(j =>
+    const candidate = (ix.byDate.get(payment.payment_date) || []).find(j =>
       j.source === 'bank_import' &&
-      j.entry_date === payment.payment_date &&
-      Math.abs(jeAmount(j, journalLines) - Number(payment.amount)) <= AMT_TOL
+      Math.abs((ix.debit.get(j.id) || 0) - Number(payment.amount)) <= AMT_TOL
     );
     if (candidate) return { status: 'matched', journal: candidate, via: 'bank_import' };
     return { status: 'missing', reason: 'Auto-imported payment — no matching bank-import journal entry found' };

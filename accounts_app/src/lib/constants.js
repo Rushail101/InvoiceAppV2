@@ -283,8 +283,12 @@ tr.clickable{cursor:pointer}
 `;
 
 // ─── HELPERS ──────────────────────────────────────────────────────────────────
-export const fmt = n => `₹${Number(n || 0).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
-export const fmtDate = d => d ? new Date(d).toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' }) : '—';
+// Formatters are built once: creating one per call (toLocaleString with options) was the slowest
+// part of drawing long lists.
+const INR_FMT = new Intl.NumberFormat('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+const DATE_FMT = new Intl.DateTimeFormat('en-IN', { day: '2-digit', month: 'short', year: 'numeric' });
+export const fmt = n => `₹${INR_FMT.format(Number(n || 0))}`;
+export const fmtDate = d => { if (!d) return '—'; const t = new Date(d); return isNaN(t) ? 'Invalid Date' : DATE_FMT.format(t); };
 // Dates are handled as local calendar dates (YYYY-MM-DD). toISOString() would
 // convert to UTC first, which in India (UTC+5:30) gives YESTERDAY's date for
 // anything done between midnight and 5:30 am, and shifts month-end dates back

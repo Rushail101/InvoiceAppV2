@@ -75,6 +75,11 @@ function TrendChart({ periods, selectedKey, onSelect, unitLabel }) {
   );
 }
 
+// "Dec 26" for "2026-12": one formatter, and each month's label worked out once.
+const MONTH_FMT = new Intl.DateTimeFormat('en-IN', { month: 'short', year: '2-digit' });
+const MONTH_LABELS = new Map();
+const MONTH_LABEL = key => { let l = MONTH_LABELS.get(key); if (l == null) { l = MONTH_FMT.format(new Date(key + '-15')); MONTH_LABELS.set(key, l); } return l; };
+
 export function AnalysisView({ journalEntries, journalLines, accounts, businesses, activeBiz, parties, invoices, payments }) {
   const [dateFrom, setDateFrom] = useState('');
   const [dateTo, setDateTo] = useState('');
@@ -118,8 +123,7 @@ export function AnalysisView({ journalEntries, journalLines, accounts, businesse
     const y = d.getFullYear(), mo = d.getMonth();
     if (granularity === 'month') {
       const key = dateStr.slice(0, 7);
-      const label = new Date(key + '-15').toLocaleDateString('en-IN', { month: 'short', year: '2-digit' });
-      return { key, label };
+      return { key, label: MONTH_LABEL(key) };
     }
     const fyStartYear = mo >= 3 ? y : y - 1;
     if (granularity === 'quarter') {
