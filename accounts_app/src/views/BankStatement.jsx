@@ -13,7 +13,8 @@ import { fmt, fmtDate } from '../lib/constants.js';
 import { ModalShell, StatCard, EmptyState, PillTabs } from '../components/ui.jsx';
 import { BankView } from './Operations.jsx';
 import { parseICICIXls, parseICICIPdf } from './BankImport.jsx';
-import { saveBankTxnsHeldBulk, setBankTxnGroup, postHeldBankTxn, dismissBankCredit } from '../lib/db.js';
+import { saveBankTxnsHeldBulk, setBankTxnGroup, postHeldBankTxn, postSplitBankTxn, dismissBankCredit } from '../lib/db.js';
+import { bankLedgerIds } from '../lib/bankMatch.js';
 import { EPS, buildCoverage, creditRemaining, filterNewRows, txnDate, journalKeys, normName } from '../lib/bankLinks.js';
 
 const CATEGORIES = [
@@ -60,6 +61,7 @@ function GroupedTab({ bankAccounts, bankTransactions = [], parties = [], invoice
   const [accts, setAccts] = useState({});                  // group key -> { dr, cr }
   const [importOpen, setImportOpen] = useState(false);
   const [busy, setBusy] = useState('');
+  const [split, setSplit] = useState(null);                  // { txn, bizId } being split across accounts
 
   const scopedAccts = useMemo(() => bankAccounts.filter(b => !activeBiz || b.business_id === activeBiz), [bankAccounts, activeBiz]);
   const acctById = useMemo(() => new Map(bankAccounts.map(b => [b.id, b])), [bankAccounts]);
@@ -217,6 +219,9 @@ function GroupedTab({ bankAccounts, bankTransactions = [], parties = [], invoice
                     <div><div style={lbl}>TXNS</div><div style={{ fontWeight: 700 }}>{g.txns.length}</div></div>
                     <div><div style={lbl}>WAITING</div><div style={{ color: g.pending.length ? 'var(--amber)' : 'var(--text3)', fontWeight: 700 }}>{g.pending.length}</div></div>
                   </div>
+                  {g.pending.length === 1 && statusOf(g.pending[0]) === 'pending' && !INVOICE_CATS.has(g.category) && (
+                    <button className="btn btn-ghost btn-sm" style={{ marginRight: 6 }} title="Divide this payment across two or more accounts" onClick={() => setSplit({ txn: g.pending[0], bizId: bizOf(g) })}>✂ Split</button>
+                  )}
                   <button className="btn btn-ghost btn-sm" onClick={() => setOpen(o => { const n = new Set(o); n.has(g.key) ? n.delete(g.key) : n.add(g.key); return n; })}>
                     {isOpen ? 'Hide' : 'Show'} transactions
                   </button>
@@ -254,7 +259,7 @@ function GroupedTab({ bankAccounts, bankTransactions = [], parties = [], invoice
                             <td className="r mono" style={{ color: 'var(--red)' }}>{t.type === 'debit' ? fmt(t.amount) : '—'}</td>
                             <td className="r mono" style={{ color: 'var(--green)' }}>{t.type === 'credit' ? fmt(t.amount) : '—'}</td>
                             <td style={{ fontSize: 11.5 }}>
-                              {st === 'pending' && <span style={{ color: 'var(--amber)' }}>waiting</span>}
+                              {st === 'pending' && <span style={{ color: 'var(--amber)' }}>waiting <button className="btn btn-ghost btn-sm" style={{ marginLeft: 6 }} title="Divide this payment across two or more accounts" onClick={() => setSplit({ txn: t, bizId: bizOf(g) })}>✂ Split</button></span>}
                               {st === 'inbooks' && <span style={{ color: 'var(--text3)' }}>already in books</span>}
                               {st === 'ignored' && <span style={{ color: 'var(--text3)' }}>ignored <button className="btn btn-ghost btn-sm" onClick={() => restore(t)}>Restore</button></span>}
                               {(st === 'linked' || st === 'part') && (
@@ -281,6 +286,12 @@ function GroupedTab({ bankAccounts, bankTransactions = [], parties = [], invoice
       </div>
       <datalist id="bank-group-names">{namedNames.map(n => <option key={n} value={n} />)}</datalist>
 
+      {split && <SplitModal txn={split.txn} accounts={accounts.filter(a => a.business_id === split.bizId)} onClose={() => setSplit(null)}
+        onSave={async (bankName, parts) => {
+          const res = await postSplitBankTxn(split.txn, bankName, parts, accounts, split.bizId);
+          setSplit(null); await reload();
+          if (res.matched) alert(`This bank row was already in your books (${res.matchedRef || 'existing entry'}), so it was linked to that instead of booked again.`);
+        }} />}
       {importOpen && <ImportModal accts={scopedAccts} existing={bankTransactions} onClose={() => setImportOpen(false)} onDone={async () => { setImportOpen(false); await reload(); }} />}
     </div>
   );
@@ -342,6 +353,70 @@ function ImportModal({ accts, existing, onClose, onDone }) {
           )}
         </div>
       )}
+      {err && <p className="err-msg">{err}</p>}
+    </ModalShell>
+  );
+}
+
+// Divide one bank row across several accounts. The parts must add up to the bank amount.
+function SplitModal({ txn, accounts, onClose, onSave }) {
+  const amount = Number(txn.amount);
+  const out = txn.type === 'debit';
+  const bankIds = useMemo(() => bankLedgerIds(accounts), [accounts]);
+  const names = useMemo(() => accounts.map(a => a.name).sort((a, b) => a.localeCompare(b)), [accounts]);
+  const otherNames = useMemo(() => accounts.filter(a => !bankIds.has(a.id)).map(a => a.name).sort((a, b) => a.localeCompare(b)), [accounts, bankIds]);
+  const defBank = accounts.find(a => /bank account/i.test(a.name))?.name || accounts.find(a => bankIds.has(a.id))?.name || '';
+  const [bank, setBank] = useState(defBank);
+  const [parts, setParts] = useState([{ account: '', amount: '', note: '' }, { account: '', amount: '', note: '' }]);
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState('');
+  const r2 = n => Math.round(n * 100) / 100;
+  const used = r2(parts.reduce((s, p) => s + (Number(p.amount) || 0), 0));
+  const left = r2(amount - used);
+  const filled = parts.filter(p => p.account && Number(p.amount) > 0);
+  const ok = bank && filled.length >= 1 && Math.abs(left) < 0.005 && filled.length === parts.filter(p => p.account || p.amount).length;
+  const set = (i, k, v) => setParts(ps => ps.map((p, j) => j === i ? { ...p, [k]: v } : p));
+  const fillRest = i => set(i, 'amount', String(r2((Number(parts[i].amount) || 0) + left)));
+  async function save() {
+    setBusy(true); setErr('');
+    try { await onSave(bank, filled); } catch (e) { setErr(e.message || String(e)); setBusy(false); }
+  }
+  return (
+    <ModalShell title="✂ Split this payment" onClose={onClose}
+      foot={<><button className="btn btn-ghost" onClick={onClose}>Cancel</button>
+        <button className="btn btn-primary" disabled={!ok || busy} onClick={save}>{busy ? 'Saving…' : `Book in ${filled.length} part${filled.length === 1 ? '' : 's'}`}</button></>}>
+      <div style={{ background: 'var(--bg3)', borderRadius: 8, padding: '10px 12px', marginBottom: 12 }}>
+        <div style={{ display: 'flex', justifyContent: 'space-between', gap: 12 }}>
+          <span style={dim}>{fmtDate(txnDate(txn))} · {out ? 'money out' : 'money in'}</span>
+          <strong style={{ fontFamily: 'var(--mono)', color: out ? 'var(--red)' : 'var(--green)' }}>{fmt(amount)}</strong>
+        </div>
+        <div style={{ fontSize: 12, marginTop: 4, overflowWrap: 'anywhere' }}>{txn.description}</div>
+      </div>
+      <div style={{ marginBottom: 12 }}>
+        <div style={lbl}>{out ? 'Paid from' : 'Received into'}</div>
+        <select value={bank} onChange={e => setBank(e.target.value)} style={{ ...fld, width: '100%' }}>
+          <option value="">Choose the bank account…</option>{names.map(n => <option key={n} value={n}>{n}</option>)}
+        </select>
+      </div>
+      <div style={lbl}>{out ? 'What it was for' : 'What it was for'} — the parts must add up to {fmt(amount)}</div>
+      {parts.map((p, i) => (
+        <div key={i} style={{ display: 'flex', gap: 6, alignItems: 'center', marginBottom: 6, flexWrap: 'wrap' }}>
+          <select aria-label={`Account ${i + 1}`} value={p.account} onChange={e => set(i, 'account', e.target.value)} style={{ ...fld, flex: '2 1 180px' }}>
+            <option value="">Account…</option>{otherNames.map(n => <option key={n} value={n}>{n}</option>)}
+          </select>
+          <input aria-label={`Amount ${i + 1}`} type="number" min="0" step="0.01" placeholder="Amount" value={p.amount} onChange={e => set(i, 'amount', e.target.value)} style={{ ...fld, width: 120, fontFamily: 'var(--mono)' }} />
+          <input aria-label={`Note ${i + 1}`} placeholder="Note (optional)" value={p.note} onChange={e => set(i, 'note', e.target.value)} style={{ ...fld, flex: '1 1 120px' }} />
+          {Math.abs(left) >= 0.005 && <button className="btn btn-ghost btn-sm" title="Put the rest here" onClick={() => fillRest(i)}>= rest</button>}
+          {parts.length > 1 && <button className="btn btn-ghost btn-sm" title="Remove" onClick={() => setParts(ps => ps.filter((_, j) => j !== i))}>✕</button>}
+        </div>
+      ))}
+      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: 8 }}>
+        <button className="btn btn-ghost btn-sm" onClick={() => setParts(ps => [...ps, { account: '', amount: '', note: '' }])}>+ Add another part</button>
+        <span style={{ fontFamily: 'var(--mono)', fontSize: 13, color: Math.abs(left) < 0.005 ? 'var(--green)' : 'var(--amber)' }}>
+          {Math.abs(left) < 0.005 ? '✓ Adds up' : left > 0 ? `${fmt(left)} still to split` : `${fmt(-left)} too much`}
+        </span>
+      </div>
+      <p style={{ ...dim, marginTop: 10 }}>Saved as one journal entry: {out ? 'each account debited, the bank credited' : 'the bank debited, each account credited'} with the full {fmt(amount)}.</p>
       {err && <p className="err-msg">{err}</p>}
     </ModalShell>
   );

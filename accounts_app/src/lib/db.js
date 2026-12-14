@@ -988,6 +988,48 @@ export async function postHeldBankTxn(txn, debitAcct, creditAcct, accounts, bizI
   return res;
 }
 
+// Split one bank row across several accounts (e.g. ₹10,000 out = ₹6,000 Rent + ₹4,000 Staff Salary).
+// One journal entry: the bank account on one side, your parts on the other. The parts must add up to
+// the bank amount exactly. parts = [{ account: '<account name>', amount, note? }]
+export async function postSplitBankTxn(txn, bankAcctName, parts, accounts, bizId) {
+  const amount = Number(txn.amount);
+  const clean = (parts || []).filter(p => p.account && Number(p.amount) > 0).map(p => ({ ...p, amount: Math.round(Number(p.amount) * 100) / 100 }));
+  if (clean.length < 1) throw new Error('Add at least one account with an amount.');
+  const total = clean.reduce((s, p) => s + p.amount, 0);
+  if (Math.abs(total - amount) > 0.005) throw new Error(`The parts add up to ${total.toFixed(2)}, but the bank row is ${amount.toFixed(2)}.`);
+  if (!bizId) throw new Error('Could not tell which business this bank row belongs to.');
+  const linked = await matchBankTxn(txn.id);
+  if (linked) {
+    await supabase.from('bank_transactions').update({ pending_link: false }).eq('id', txn.id);
+    return { matched: true, matchedRef: linked.reference };
+  }
+  const biz = accounts.filter(a => a.business_id === bizId);
+  const byName = n => biz.find(a => a.name === n);
+  const bank = byName(bankAcctName);
+  if (!bank) throw new Error(`Account "${bankAcctName}" not found.`);
+  const lineAccts = clean.map(p => { const a = byName(p.account); if (!a) throw new Error(`Account "${p.account}" not found.`); return a; });
+  const out = txn.type === 'debit';        // money out: Dr parts / Cr bank. Money in: Dr bank / Cr parts.
+  const what = clean.map(p => p.account).join(' + ');
+  const { data: jnl, error: jErr } = await supabase.from('journal_entries').insert({
+    business_id: bizId,
+    entry_date: txn.txn_date || txn.date,
+    reference: txn.reference || `BANK-${txn.id.slice(0, 8)}`,
+    description: `Split: ${what}`,
+    narration: txn.description,
+    source: 'bank_import',
+    source_id: txn.id,
+  }).select().single();
+  if (jErr) throw jErr;
+  const lines = [
+    ...clean.map((p, i) => ({ journal_id: jnl.id, account_id: lineAccts[i].id, type: out ? 'debit' : 'credit', amount: p.amount, narration: p.note || txn.description })),
+    { journal_id: jnl.id, account_id: bank.id, type: out ? 'credit' : 'debit', amount, narration: txn.description },
+  ];
+  const { error: lErr } = await supabase.from('journal_lines').insert(lines);
+  if (lErr) { await supabase.from('journal_entries').delete().eq('id', jnl.id); throw lErr; }
+  await supabase.from('bank_transactions').update({ journal_posted: true, pending_link: false }).eq('id', txn.id);
+  return { journalId: jnl.id };
+}
+
 // Self-contained loader for the "Link bank payment" button on the Invoices page, so Invoices itself
 // doesn't have to load every bank row up front. Returns bank rows of one direction for the given
 // business, their links, and the ids of bank rows that already have their own journal entry.
