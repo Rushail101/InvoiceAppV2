@@ -1104,6 +1104,15 @@ export async function saveBankTxn(data) {
   const { error } = await supabase.from('bank_transactions').insert(data);
   if (error) throw error;
 }
+// Fix a bank row you added or imported wrongly. Amount / date / direction can only change while the row
+// isn't in the books yet (the caller checks); name and narration can always change.
+export async function updateBankTxn(id, patch) {
+  const upd = {};
+  for (const k of ['txn_date', 'description', 'reference', 'type', 'amount', 'group_name']) if (k in patch) upd[k] = patch[k];
+  if ('amount' in upd) { upd.amount = Number(upd.amount); if (!(upd.amount > 0)) throw new Error('Amount must be more than zero.'); }
+  if ('group_name' in upd) upd.group_name = (upd.group_name || '').trim() || null;
+  must(await supabase.from('bank_transactions').update(upd).eq('id', id), 'Bank transaction update');
+}
 export async function deleteBankTxn(id) {
   await deleteJournalsFor('bank_import', id);
   must(await supabase.from('bank_transactions').delete().eq('id', id), 'Bank transaction delete');

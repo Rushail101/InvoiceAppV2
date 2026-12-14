@@ -13,7 +13,7 @@ import { fmt, fmtDate } from '../lib/constants.js';
 import { ModalShell, StatCard, EmptyState, PillTabs } from '../components/ui.jsx';
 import { BankView } from './Operations.jsx';
 import { parseICICIXls, parseICICIPdf } from './BankImport.jsx';
-import { saveBankTxnsHeldBulk, setBankTxnGroup, postHeldBankTxn, postSplitBankTxn, dismissBankCredit } from '../lib/db.js';
+import { saveBankTxnsHeldBulk, setBankTxnGroup, postHeldBankTxn, postSplitBankTxn, dismissBankCredit, updateBankTxn, deleteBankTxn } from '../lib/db.js';
 import { bankLedgerIds } from '../lib/bankMatch.js';
 import { EPS, buildCoverage, creditRemaining, filterNewRows, txnDate, journalKeys, normName } from '../lib/bankLinks.js';
 
@@ -25,10 +25,13 @@ const CATEGORIES = [
   { id: 'owner', label: 'Owner / Capital' },
   { id: 'loan', label: 'Loan / Bank' },
   { id: 'utility', label: 'Utility / Rent' },
+  { id: 'transport', label: 'Transport / Logistics' },
   { id: 'tax', label: 'Tax / Government' },
   { id: 'other', label: 'Other' },
 ];
 const INVOICE_CATS = new Set(['customer', 'vendor']);
+// Accounts filled in for you when a group gets one of these categories (you can still change them).
+const CAT_DEFAULT_ACCT = { transport: 'Shipping & Freight', staff: 'Wages & Salaries' };
 const variantKey = d => String(d || '').toLowerCase().replace(/\d+/g, '').replace(/[^a-z ]/g, ' ').replace(/\s+/g, ' ').trim();
 
 export function BankStatementView(props) {
@@ -62,6 +65,7 @@ function GroupedTab({ bankAccounts, bankTransactions = [], parties = [], invoice
   const [importOpen, setImportOpen] = useState(false);
   const [busy, setBusy] = useState('');
   const [split, setSplit] = useState(null);                  // { txn, bizId } being split across accounts
+  const [editing, setEditing] = useState(null);              // { txn, status } being edited
 
   const scopedAccts = useMemo(() => bankAccounts.filter(b => !activeBiz || b.business_id === activeBiz), [bankAccounts, activeBiz]);
   const acctById = useMemo(() => new Map(bankAccounts.map(b => [b.id, b])), [bankAccounts]);
@@ -140,8 +144,16 @@ function GroupedTab({ bankAccounts, bankTransactions = [], parties = [], invoice
     catch (e) { alert(e.message || String(e)); }
   }
 
+  // The two accounts a group posts to: what you picked, else a default for its category.
+  function acctsFor(g) {
+    if (accts[g.key]) return accts[g.key];
+    const want = CAT_DEFAULT_ACCT[g.category];
+    const mine = accounts.filter(x => x.business_id === bizOf(g));
+    if (!want || !mine.some(x => x.name === want) || !mine.some(x => x.name === 'Bank Account')) return {};
+    return g.paid >= g.received ? { dr: want, cr: 'Bank Account' } : { dr: 'Bank Account', cr: want };
+  }
   async function postGroup(g) {
-    const a = accts[g.key] || {};
+    const a = acctsFor(g);
     if (!a.dr || !a.cr) return alert('Choose both a debit and a credit account.');
     if (!confirm(`Post ${g.pending.length} transaction(s) as journal entries?\n\nDr ${a.dr}\nCr ${a.cr}`)) return;
     setBusy(g.key);
@@ -161,6 +173,13 @@ function GroupedTab({ bankAccounts, bankTransactions = [], parties = [], invoice
     setBusy(g.key);
     try { for (const t of g.pending) await dismissBankCredit(t.id, true, 'Ignored from Bank import'); await reload(); }
     catch (e) { alert(e.message || String(e)); }
+    setBusy('');
+  }
+  async function removeTxn(t, st) {
+    const extra = st === 'inbooks' ? '\n\nIts journal entry from this page is deleted too (entries you made yourself are kept).' : '';
+    if (!confirm(`Delete this bank transaction?\n\n${fmtDate(txnDate(t))} · ${t.type === 'debit' ? 'paid' : 'received'} ${fmt(t.amount)}\n${t.description}${extra}`)) return;
+    setBusy(t.id);
+    try { await deleteBankTxn(t.id); await reload(); } catch (e) { alert(e.message || String(e)); }
     setBusy('');
   }
   async function restore(t) { try { await dismissBankCredit(t.id, false); await reload(); } catch (e) { alert(e.message || String(e)); } }
@@ -194,7 +213,7 @@ function GroupedTab({ bankAccounts, bankTransactions = [], parties = [], invoice
           const isOpen = open.has(g.key);
           const showPost = g.category && !INVOICE_CATS.has(g.category);
           const bizAccts = showPost ? accounts.filter(a => a.business_id === bizOf(g)) : [];
-          const a = accts[g.key] || {};
+          const a = acctsFor(g);
           return (
             <div key={g.key} style={{ background: 'var(--bg2)', border: '1px solid var(--border)', borderRadius: 12, padding: '16px 20px', contentVisibility: 'auto', containIntrinsicSize: '0 150px' }}>
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-end', gap: 20, flexWrap: 'wrap' }}>
@@ -248,7 +267,7 @@ function GroupedTab({ bankAccounts, bankTransactions = [], parties = [], invoice
               {isOpen && (
                 <div className="table-wrap" style={{ marginTop: 10, marginBottom: 0 }}>
                   <table>
-                    <thead><tr><th>Date</th><th>Narration</th><th className="r">Debit</th><th className="r">Credit</th><th>Status</th></tr></thead>
+                    <thead><tr><th>Date</th><th>Narration</th><th className="r">Debit</th><th className="r">Credit</th><th>Status</th><th></th></tr></thead>
                     <tbody>
                       {g.txns.map(t => {
                         const st = statusOf(t);
@@ -272,6 +291,12 @@ function GroupedTab({ bankAccounts, bankTransactions = [], parties = [], invoice
                                 </span>
                               )}
                             </td>
+                            <td style={{ whiteSpace: 'nowrap', textAlign: 'right' }}>
+                              <button className="btn btn-ghost btn-sm" title="Edit this transaction" aria-label="Edit" onClick={() => setEditing({ txn: t, status: st })}>✏️</button>
+                              <button className="btn btn-ghost btn-sm" style={{ marginLeft: 4 }} aria-label="Delete"
+                                title={st === 'linked' || st === 'part' ? 'Linked to an invoice / bill — unlink it from the payment first' : 'Delete this transaction'}
+                                disabled={st === 'linked' || st === 'part' || busy === t.id} onClick={() => removeTxn(t, st)}>🗑</button>
+                            </td>
                           </tr>
                         );
                       })}
@@ -286,6 +311,8 @@ function GroupedTab({ bankAccounts, bankTransactions = [], parties = [], invoice
       </div>
       <datalist id="bank-group-names">{namedNames.map(n => <option key={n} value={n} />)}</datalist>
 
+      {editing && <EditTxnModal txn={editing.txn} locked={editing.status !== 'pending' && editing.status !== 'ignored'} names={namedNames}
+        onClose={() => setEditing(null)} onSave={async patch => { await updateBankTxn(editing.txn.id, patch); setEditing(null); setOv({}); await reload(); }} />}
       {split && <SplitModal txn={split.txn} accounts={accounts.filter(a => a.business_id === split.bizId)} onClose={() => setSplit(null)}
         onSave={async (bankName, parts) => {
           const res = await postSplitBankTxn(split.txn, bankName, parts, accounts, split.bizId);
@@ -417,6 +444,46 @@ function SplitModal({ txn, accounts, onClose, onSave }) {
         </span>
       </div>
       <p style={{ ...dim, marginTop: 10 }}>Saved as one journal entry: {out ? 'each account debited, the bank credited' : 'the bank debited, each account credited'} with the full {fmt(amount)}.</p>
+      {err && <p className="err-msg">{err}</p>}
+    </ModalShell>
+  );
+}
+
+// Fix a wrong bank transaction. Money fields are locked once it is in the books or linked.
+function EditTxnModal({ txn, locked, names, onClose, onSave }) {
+  const [f, setF] = useState({
+    txn_date: String(txnDate(txn) || '').slice(0, 10), description: txn.description || '', reference: txn.reference || '',
+    type: txn.type, amount: String(txn.amount), group_name: txn.group_name || '',
+  });
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState('');
+  const set = k => e => setF(x => ({ ...x, [k]: e.target.value }));
+  async function save() {
+    setBusy(true); setErr('');
+    const patch = { description: f.description, reference: f.reference, group_name: f.group_name };
+    if (!locked) Object.assign(patch, { txn_date: f.txn_date, type: f.type, amount: f.amount });
+    try { await onSave(patch); } catch (e) { setErr(e.message || String(e)); setBusy(false); }
+  }
+  return (
+    <ModalShell title="✏️ Edit bank transaction" onClose={onClose}
+      foot={<><button className="btn btn-ghost" onClick={onClose}>Cancel</button>
+        <button className="btn btn-primary" disabled={busy} onClick={save}>{busy ? 'Saving…' : 'Save'}</button></>}>
+      <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
+        <div><div style={lbl}>Date</div><input aria-label="Date" type="date" value={f.txn_date} disabled={locked} onChange={set('txn_date')} style={{ ...fld, width: '100%' }} /></div>
+        <div><div style={lbl}>Money</div>
+          <select aria-label="Money in or out" value={f.type} disabled={locked} onChange={set('type')} style={{ ...fld, width: '100%' }}>
+            <option value="debit">Paid (money out)</option><option value="credit">Received (money in)</option>
+          </select></div>
+        <div><div style={lbl}>Amount</div><input aria-label="Amount" type="number" min="0" step="0.01" value={f.amount} disabled={locked} onChange={set('amount')} style={{ ...fld, width: '100%', fontFamily: 'var(--mono)' }} /></div>
+        <div><div style={lbl}>Reference / UTR</div><input aria-label="Reference" value={f.reference} onChange={set('reference')} style={{ ...fld, width: '100%' }} /></div>
+      </div>
+      <div style={{ marginTop: 10 }}><div style={lbl}>Narration</div><input aria-label="Narration" value={f.description} onChange={set('description')} style={{ ...fld, width: '100%' }} /></div>
+      <div style={{ marginTop: 10 }}><div style={lbl}>Group</div>
+        <input aria-label="Group" list="bank-edit-names" value={f.group_name} placeholder="Leave empty to take it out of the group" onChange={set('group_name')} style={{ ...fld, width: '100%' }} />
+        <datalist id="bank-edit-names">{names.map(n => <option key={n} value={n} />)}</datalist>
+        <div style={{ ...dim, marginTop: 4 }}>Wrong group? Type the right name, or clear it to make it its own card.</div>
+      </div>
+      {locked && <p style={{ ...dim, marginTop: 10, color: 'var(--amber)' }}>This one is already in your books or linked, so date, amount and in/out are locked. To change them, delete it and add it again.</p>}
       {err && <p className="err-msg">{err}</p>}
     </ModalShell>
   );
