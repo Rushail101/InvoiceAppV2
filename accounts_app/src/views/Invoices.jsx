@@ -1,6 +1,15 @@
 import { useState, useEffect, useRef } from 'react';
 import { fmt, fmtDate, today, GST_RATES, PAY_MODES, INDIAN_STATES, gstType, calcLineTax, nextInvNum, getFY, getFYForDate, garmentGSTRate, isGSTINValid, guessHSN, isHSNValid, MIN_HSN_DIGITS, needsEwayBill, ewayBillThreshold, invoiceDue, isOverdue } from '../lib/constants.js';
 import { saveInvoice, getInvoiceItems, updateInvoiceStatus, updateInvoice, deleteInvoice, cancelInvoice, savePaymentWithJournal, saveCreditNote, supabase } from '../lib/db.js';
+import { BillReaderPanel } from '../components/BillReaderPanel.jsx';
+import { billFileUrl } from '../lib/billFile.js';
+
+// Open a private file in a new tab: the tab opens first (so pop-up blockers allow it), then gets the short-lived link.
+async function openFile(path) {
+  const w = window.open('', '_blank');
+  try { const url = await billFileUrl(path); if (w) w.location = url; else window.location.assign(url); }
+  catch (e) { if (w) w.close(); toast(e.message || 'Could not open the file', 'error'); }
+}
 import { printInvoice } from '../lib/pdf.js';
 import { Badge, ModalShell, FG, PayHistory, EmptyState, toast } from '../components/ui.jsx';
 import { LinkBankPaymentModal } from '../components/LinkBankPayment.jsx';
@@ -85,7 +94,10 @@ export function InvoiceModal({ onClose, onSave, businesses, parties, catalogItem
     // unregistered (B2C). A GSTIN string = explicitly locked as registered.
     // See effectiveGstin() in constants.js.
     party_gstin_snapshot: editData?.party_gstin_snapshot ?? null,
+    attachment_path: editData?.attachment_path || null,   // the supplier's own bill (PDF / photo)
   });
+  const [extraParties, setExtraParties] = useState([]);   // suppliers added from a bill that was read
+  const [billTotal, setBillTotal] = useState(null);       // total printed on that bill, to compare with
 
   const [items, setItems] = useState(
     editData?.items?.length ? editData.items
@@ -126,9 +138,10 @@ export function InvoiceModal({ onClose, onSave, businesses, parties, catalogItem
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
   const bizObj = businesses.find(b => b.id === f.business_id) || {};
-  const partyObj = parties.find(p => p.id === f.party_id) || {};
+  const allParties = extraParties.length ? [...parties, ...extraParties] : parties;
+  const partyObj = allParties.find(p => p.id === f.party_id) || {};
   const isIntrastate = gstType(bizObj.state, partyObj.state) === 'intrastate';
-  const filteredParties = parties.filter(p => p.business_id === f.business_id);
+  const filteredParties = allParties.filter(p => p.business_id === f.business_id);
 
   // Pass 1 — no invoice-level discount yet — just to know the pre-discount
   // grand total, which the ratio below is solved against.
@@ -277,6 +290,32 @@ export function InvoiceModal({ onClose, onSave, businesses, parties, catalogItem
 
       {isPF && <div className="pf-banner">⚡ Proforma Invoice — numbered in your PI series. Use "→ Invoice" to convert when approved.</div>}
       {f.ops_order_key && <div className="info-banner">🔗 Production order <b>{f.po_number || 'without PO number'}</b> — lines were filled from the order. Check HSN codes and quantities before saving.</div>}
+
+      {isPurchase && (
+        <BillReaderPanel businessId={f.business_id} ourGstin={bizObj.gstin} parties={filteredParties} attachmentPath={f.attachment_path}
+          onAttached={path => setF(x => ({ ...x, attachment_path: path }))}
+          onApply={({ party, invoice_number, issue_date, due_date, items: billItems, billTotal: bt }) => {
+            if (!parties.some(p => p.id === party.id)) setExtraParties(x => [...x, party]);
+            numberTouched.current = true;
+            setF(x => ({
+              ...x, party_id: party.id, invoice_number: invoice_number || x.invoice_number,
+              issue_date: issue_date || x.issue_date, due_date: due_date || x.due_date,
+              price_mode: 'exclusive', discount_percent: 0, discount_amount: 0,
+              round_off: bt ? Math.abs(bt - Math.round(bt)) < 0.005 : x.round_off,
+            }));
+            setItems(billItems);
+            setBillTotal(bt);
+          }} />
+      )}
+      {isPurchase && billTotal != null && (
+        <div className="info-banner" style={{ color: Math.abs(billTotal - payableTotal) <= 1 ? 'var(--green)' : 'var(--amber)' }}>
+          {Math.abs(billTotal - payableTotal) <= 1
+            ? (Math.abs(billTotal - payableTotal) < 0.01
+              ? <>✓ This bill comes to {fmt(payableTotal)}, same as the supplier's bill.</>
+              : <>✓ This bill comes to {fmt(payableTotal)}; the supplier's says {fmt(billTotal)}. That's just their rounding; pay what their bill says.</>)
+            : <>⚠ The supplier's bill says {fmt(billTotal)} but this one comes to {fmt(payableTotal)}. Check the GST rate, the supplier's state (CGST/SGST vs IGST) and the amounts.</>}
+        </div>
+      )}
 
       {/* Top fields */}
       <div className="form-row cols-3">
@@ -927,6 +966,7 @@ export function InvoicesView({ invoices, businesses, parties, activeBiz, reload,
                   <td>
                     <div className="row-actions">
                       {inv.status === 'proforma' && <button className="btn btn-warning btn-sm" title="Manually assign invoice number now" onClick={() => convertProforma(inv)}>→ Invoice</button>}
+                      {purchaseMode && inv.attachment_path && <button className="btn btn-ghost btn-sm" title="Open the supplier's bill" aria-label="Open attached bill" onClick={() => openFile(inv.attachment_path)}>📎</button>}
                       {!['paid', 'cancelled'].includes(inv.status) && bal > 0.01 && <button className="btn btn-ghost btn-sm" title={purchaseMode ? 'Record a payment to the supplier' : 'Record a payment received'} onClick={() => setPayInv(inv)}>💰 {isProforma ? 'Advance' : 'Pay'}</button>}
                       <button className="btn btn-ghost btn-sm" onClick={() => dlPDF(inv)} title="Download / print PDF">PDF</button>
                       {!cancelled && <button className="btn btn-ghost btn-sm" onClick={() => openEdit(inv)}>Edit</button>}

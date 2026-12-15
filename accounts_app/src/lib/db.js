@@ -182,6 +182,14 @@ export async function saveParty(data, id) {
     if (error) throw error;
   }
 }
+// A supplier added straight from a bill that was read ("Read a supplier bill").
+export async function createSupplier({ business_id, name, gstin, state }) {
+  const { data, error } = await supabase.from('parties')
+    .insert({ business_id, name: name.trim(), gstin: gstin || null, state: state || null, type: 'vendor' })
+    .select().single();
+  if (error) throw error;
+  return data;
+}
 export async function deleteParty(id) {
   const { error } = await supabase.from('parties').delete().eq('id', id);
   if (error) throw error;
@@ -209,7 +217,7 @@ const INV_COLS = [
   'subtotal','cgst_amount','sgst_amount','igst_amount','tax_amount',
   'total','is_interstate','tds_amount','reverse_charge','ship_to_address',
   'itc_eligible','itc_ineligible_reason','purchase_order_ref','grn_ref','journal_posted',
-  'party_gstin_snapshot',
+  'party_gstin_snapshot', 'attachment_path',
   'ops_order_key','po_number',   // link to a production order (sql/integration/001)
 ];
 
@@ -217,7 +225,7 @@ function pickInvCols(data) {
   return Object.fromEntries(
     Object.entries(data).filter(([k, v]) => INV_COLS.includes(k)
       // integration columns only exist after sql/integration/001 — leave them out when unused
-      && !(['ops_order_key', 'po_number'].includes(k) && (v == null || v === '')))
+      && !(['ops_order_key', 'po_number', 'attachment_path'].includes(k) && (v == null || v === '')))
   );
 }
 
