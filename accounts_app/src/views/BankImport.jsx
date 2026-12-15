@@ -20,7 +20,7 @@
 
 import { pagesFromPdfjs, parseIciciPages } from '../lib/iciciPdf.js';
 import { useState, useCallback, useRef } from 'react';
-import { fmt, fmtDate, today } from '../lib/constants.js';
+import { fmt, fmtDate, today, payModeFromNarration } from '../lib/constants.js';
 import { saveBankTxnWithJournal, savePayment, updateInvoiceStatus } from '../lib/db.js';
 import { ModalShell, FG } from '../components/ui.jsx';
 import { classifyBankTransaction, matchBankTransaction, saveBankAutomationRule } from '../lib/automation.js';
@@ -296,7 +296,7 @@ export function BankImportModal({
             await savePayment({
               invoice_id: row.editedInvoiceId, business_id: inv.business_id,
               party_id: row.editedPartyId || inv.party_id, amount: appliedAmount,
-              payment_date: row.date, method: 'Bank Transfer',
+              payment_date: row.date, method: payModeFromNarration(row.description || row.narration),
               reference: row.reference || '', notes: 'Auto-imported from bank statement',
             });
             await updateInvoiceStatus(row.editedInvoiceId, isFullyPaid ? 'paid' : 'partially_paid');

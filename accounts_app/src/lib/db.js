@@ -1,6 +1,6 @@
 // db.js — all Supabase queries in one place
 import { classifyBankTransaction } from './automation.js';
-import { invoiceDue } from './constants.js';
+import { invoiceDue, payModeFromNarration } from './constants.js';
 
 export let supabase = null;
 
@@ -574,7 +574,7 @@ export async function recordReceiptFromBank({ txn, invoice, amount, hasJournal, 
   if (!(amt > 0)) throw new Error('Enter an amount greater than zero.');
   const rec = {
     invoice_id: invoice.id, business_id: invoice.business_id, party_id: invoice.party_id || null,
-    amount: amt, payment_date: txn.txn_date || txn.date, method: 'Bank Transfer',
+    amount: amt, payment_date: txn.txn_date || txn.date, method: payModeFromNarration(txn.description),
     reference: txn.reference || '',
     notes: hasJournal ? AUTO_IMPORT_NOTE : 'Linked from bank statement',
   };

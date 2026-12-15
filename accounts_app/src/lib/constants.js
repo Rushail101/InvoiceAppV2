@@ -583,6 +583,19 @@ export const EXPENSE_CATEGORIES = [
 
 export const GST_RATES = [0, 5, 12, 18, 28];
 export const PAY_MODES = ['UPI', 'NEFT', 'RTGS', 'IMPS', 'Cheque', 'Cash', 'Other'];
+// Payment method for a payment made from a bank statement row. The payments table only accepts
+// PAY_MODES values, so read it from the narration ("UPI/…", "NEFT-…", "MMT/IMPS/…") and use
+// 'Other' when the narration doesn't say.
+export function payModeFromNarration(narration = '') {
+  const n = String(narration).toUpperCase();
+  if (/\bRTGS\b/.test(n)) return 'RTGS';
+  if (/\bNEFT\b/.test(n)) return 'NEFT';
+  if (/\bIMPS\b|\bMMT\b/.test(n)) return 'IMPS';
+  if (/\bUPI\b|@[A-Z]{2,}/.test(n)) return 'UPI';
+  if (/\bCHQ\b|\bCHEQUE\b|\bCLG\b|\bCLEARING\b/.test(n)) return 'Cheque';
+  if (/\bCASH\b|\bATM\b/.test(n)) return 'Cash';
+  return 'Other';
+}
 export const INDIAN_STATES = [
   'Andaman and Nicobar Islands', 'Andhra Pradesh', 'Arunachal Pradesh', 'Assam',
   'Bihar', 'Chandigarh', 'Chhattisgarh', 'Dadra and Nagar Haveli', 'Daman and Diu',
