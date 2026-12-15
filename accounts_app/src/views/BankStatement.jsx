@@ -63,6 +63,8 @@ function GroupedTab({ bankAccounts, bankTransactions = [], parties = [], invoice
   const [open, setOpen] = useState(() => new Set());
   const [ov, setOv] = useState({});                        // optimistic name / category edits: txn id -> { group_name, group_category }
   const [accts, setAccts] = useState({});                  // group key -> { dr, cr }
+  const [noBill, setNoBill] = useState(() => new Set());   // vendor / customer cards opened for 'Book without a bill'
+  const [upTo, setUpTo] = useState({});                    // group key -> only book rows on or before this date
   const [importOpen, setImportOpen] = useState(false);
   const [busy, setBusy] = useState('');
   const [split, setSplit] = useState(null);                  // { txn, bizId } being split across accounts
@@ -82,6 +84,22 @@ function GroupedTab({ bankAccounts, bankTransactions = [], parties = [], invoice
   const keys = useMemo(() => journalKeys(journalEntries), [journalEntries]);
   const invById = useMemo(() => new Map(invoices.map(i => [i.id, i])), [invoices]);
   const payById = useMemo(() => new Map(payments.map(p => [p.id, p])), [payments]);
+  // Unpaid bills / invoices per party name, to warn before booking a vendor's payments without a bill.
+  const openByParty = useMemo(() => {
+    const paid = new Map();
+    for (const p of payments) paid.set(p.invoice_id, (paid.get(p.invoice_id) || 0) + Number(p.amount || 0));
+    const pname = new Map(parties.map(p => [p.id, normName(p.name)]));
+    const m = new Map();
+    for (const i of invoices) {
+      if (i.status === 'cancelled' || i.status === 'draft') continue;
+      const due = Number(i.total || 0) - (paid.get(i.id) || 0);
+      if (due < 1) continue;
+      const k = `${pname.get(i.party_id) || ''}|${i.type === 'purchase' ? 'vendor' : 'customer'}`;
+      const e = m.get(k) || m.set(k, { count: 0, due: 0 }).get(k);
+      e.count++; e.due += due;
+    }
+    return m;
+  }, [invoices, payments, parties]);
   const linksByBank = useMemo(() => { const m = new Map(); bankLinks.forEach(l => (m.get(l.bank_txn_id) || m.set(l.bank_txn_id, []).get(l.bank_txn_id)).push(l)); return m; }, [bankLinks]);
 
   const statusOf = t => {
@@ -155,18 +173,35 @@ function GroupedTab({ bankAccounts, bankTransactions = [], parties = [], invoice
   // The two accounts a group posts to: what you picked, else a default for its category.
   function acctsFor(g) {
     if (accts[g.key]) return accts[g.key];
+    if (INVOICE_CATS.has(g.category)) {
+      const mine = accounts.filter(x => x.business_id === bizOf(g));
+      const has = n => mine.some(x => x.name === n);
+      if (!has('Bank Account')) return {};
+      const cost = ['Raw Materials', 'Purchases', 'Job Work'].find(has) || '';
+      const sale = ['Sales Revenue', 'Sales'].find(has) || '';
+      return g.category === 'vendor'
+        ? (g.paid >= g.received ? { dr: cost, cr: 'Bank Account' } : { dr: 'Bank Account', cr: cost })
+        : (g.received >= g.paid ? { dr: 'Bank Account', cr: sale } : { dr: sale, cr: 'Bank Account' });
+    }
     const want = CAT_DEFAULT_ACCT[g.category];
     const mine = accounts.filter(x => x.business_id === bizOf(g));
     if (!want || !mine.some(x => x.name === want) || !mine.some(x => x.name === 'Bank Account')) return {};
     return g.paid >= g.received ? { dr: want, cr: 'Bank Account' } : { dr: 'Bank Account', cr: want };
   }
+  const rowsToBook = g => {
+    const lim = INVOICE_CATS.has(g.category) ? upTo[g.key] : '';
+    return lim ? g.pending.filter(t => String(txnDate(t) || '').slice(0, 10) <= lim) : g.pending;
+  };
   async function postGroup(g) {
     const a = acctsFor(g);
+    const rows = rowsToBook(g);
     if (!a.dr || !a.cr) return alert('Choose both a debit and a credit account.');
-    if (!confirm(`Post ${g.pending.length} transaction(s) as journal entries?\n\nDr ${a.dr}\nCr ${a.cr}`)) return;
+    if (!rows.length) return alert('No waiting transactions on or before that date.');
+    const warn = INVOICE_CATS.has(g.category) ? '\n\nThese will NOT be linked to any bill / invoice.' : '';
+    if (!confirm(`Post ${rows.length} transaction(s) as journal entries?\n\nDr ${a.dr}\nCr ${a.cr}${warn}`)) return;
     setBusy(g.key);
     let ok = 0; const errs = [];
-    for (const t of g.pending) {
+    for (const t of rows) {
       try {
         const res = await postHeldBankTxn(t, a.dr, a.cr, accounts, bizOf(g));
         if (res.skipped) errs.push(`${fmtDate(txnDate(t))} ${fmt(t.amount)}: ${res.skipReason}`); else ok++;
@@ -223,7 +258,8 @@ function GroupedTab({ bankAccounts, bankTransactions = [], parties = [], invoice
       <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
         {shown.slice(0, limit).map(g => {
           const isOpen = open.has(g.key);
-          const showPost = g.category && !INVOICE_CATS.has(g.category);
+          const isParty = INVOICE_CATS.has(g.category);
+          const showPost = g.category && (!isParty || noBill.has(g.key));
           const bizAccts = showPost ? accounts.filter(a => a.business_id === bizOf(g)) : [];
           const a = acctsFor(g);
           return (
@@ -253,6 +289,12 @@ function GroupedTab({ bankAccounts, bankTransactions = [], parties = [], invoice
                   {g.pending.length === 1 && statusOf(g.pending[0]) === 'pending' && !INVOICE_CATS.has(g.category) && (
                     <button className="btn btn-ghost btn-sm" style={{ marginRight: 6 }} title="Divide this payment across two or more accounts" onClick={() => setSplit({ txn: g.pending[0], bizId: bizOf(g) })}>✂ Split</button>
                   )}
+                  {isParty && g.pending.length > 0 && (
+                    <button className="btn btn-ghost btn-sm" style={{ marginRight: 6 }} title="For payments with no bill / invoice in the app: book them straight to purchases or sales"
+                      onClick={() => setNoBill(o => { const n = new Set(o); n.has(g.key) ? n.delete(g.key) : n.add(g.key); return n; })}>
+                      {noBill.has(g.key) ? 'Close' : '📒 Book without a bill'}
+                    </button>
+                  )}
                   <button className="btn btn-ghost btn-sm" onClick={() => setOpen(o => { const n = new Set(o); n.has(g.key) ? n.delete(g.key) : n.add(g.key); return n; })}>
                     {isOpen ? 'Hide' : 'Show'} transactions
                   </button>
@@ -262,6 +304,16 @@ function GroupedTab({ bankAccounts, bankTransactions = [], parties = [], invoice
                 {g.txns.length === 1 ? g.txns[0].description : g.variants > 1 ? `Merged from ${g.variants} narration variations` : g.txns[0].description}
               </div>
 
+              {showPost && isParty && (() => {
+                const o = openByParty.get(`${normName(g.name)}|${g.category}`);
+                return (
+                  <div style={{ marginTop: 10, fontSize: 12, lineHeight: 1.5, color: o ? 'var(--amber)' : 'var(--text3)' }}>
+                    {o
+                      ? <>⚠ {g.name} has {o.count} unpaid {g.category === 'vendor' ? 'bill' : 'invoice'}{o.count === 1 ? '' : 's'} ({fmt(o.due)}) in the app. Payments for those should be linked from the {g.category === 'vendor' ? 'bill' : 'invoice'} instead, or they'll be counted twice. Use “Only up to” to book just the older ones.</>
+                      : <>Books these payments straight to {g.category === 'vendor' ? 'purchases' : 'sales'} (no bill / invoice linked). Change the accounts if needed.</>}
+                  </div>
+                );
+              })()}
               {showPost && (
                 <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap', marginTop: 10 }}>
                   <select value={a.dr || ''} onChange={e => setAccts(x => ({ ...x, [g.key]: { ...a, dr: e.target.value } }))} style={{ ...fld, flex: 1, minWidth: 170 }}>
@@ -271,8 +323,13 @@ function GroupedTab({ bankAccounts, bankTransactions = [], parties = [], invoice
                   <select value={a.cr || ''} onChange={e => setAccts(x => ({ ...x, [g.key]: { ...a, cr: e.target.value } }))} style={{ ...fld, flex: 1, minWidth: 170 }}>
                     <option value="">Credit account…</option>{bizAccts.map(x => <option key={x.id} value={x.name}>{x.name}</option>)}
                   </select>
-                  <button className="btn btn-primary btn-sm" disabled={busy === g.key || !g.pending.length} onClick={() => postGroup(g)}>Post {g.pending.length} waiting</button>
-                  <button className="btn btn-ghost btn-sm" disabled={busy === g.key || !g.pending.length} onClick={() => ignoreGroup(g)}>Ignore</button>
+                  {isParty && (
+                    <label style={{ ...dim, display: 'flex', alignItems: 'center', gap: 6 }}>Only up to
+                      <input type="date" aria-label="Only up to" value={upTo[g.key] || ''} onChange={e => setUpTo(x => ({ ...x, [g.key]: e.target.value }))} style={{ ...fld, padding: '4px 8px' }} />
+                    </label>
+                  )}
+                  <button className="btn btn-primary btn-sm" disabled={busy === g.key || !rowsToBook(g).length} onClick={() => postGroup(g)}>Post {rowsToBook(g).length} waiting</button>
+                  {!isParty && <button className="btn btn-ghost btn-sm" disabled={busy === g.key || !g.pending.length} onClick={() => ignoreGroup(g)}>Ignore</button>}
                 </div>
               )}
 
