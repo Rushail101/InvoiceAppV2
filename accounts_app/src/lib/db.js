@@ -73,8 +73,17 @@ async function fetchAll(table, { order, select } = {}) {
 //   loadCore()  — the small tables every screen needs; loaded on start and on every refresh.
 //   loadHeavy() — the big tables (journal lines, bank transactions, invoice line items),
 //                 fetched only the first time a screen that needs them is opened.
+// Partners (sql/migrations/010_partners.sql). Until that SQL is run the Partners page asks for it.
+async function loadPartnersSafe() {
+  try { return { partners: await fetchAll('partners', { order: { column: 'name', ascending: true } }), ready: true }; }
+  catch (e) {
+    if (/does not exist|schema cache|could not find the table|relation/i.test(e?.message || String(e))) return { partners: [], ready: false };
+    throw e;
+  }
+}
+
 export async function loadCore() {
-  const [biz, inv, par, exp, pay, accs, banks, itms, dcs, cns, dns] = await Promise.all([
+  const [biz, inv, par, exp, pay, accs, banks, itms, dcs, cns, dns, pts] = await Promise.all([
     fetchAll('businesses', { order: { column: 'name', ascending: true } }),
     fetchAll('invoices', { order: { column: 'created_at', ascending: false } }),
     fetchAll('parties', { order: { column: 'name', ascending: true } }),
@@ -86,11 +95,12 @@ export async function loadCore() {
     fetchAll('delivery_challans', { order: { column: 'challan_date', ascending: false } }),
     fetchAll('credit_notes', { order: { column: 'created_at', ascending: false } }),
     fetchAll('debit_notes', { order: { column: 'created_at', ascending: false } }),
+    loadPartnersSafe(),
   ]);
   return {
     businesses: biz, invoices: inv, parties: par, expenses: exp, payments: pay,
     accounts: accs, bankAccounts: banks, items: itms, challans: dcs,
-    creditNotes: cns, debitNotes: dns,
+    creditNotes: cns, debitNotes: dns, partners: pts.partners, partnersReady: pts.ready,
   };
 }
 
@@ -190,6 +200,64 @@ export async function createSupplier({ business_id, name, gstin, state }) {
   if (error) throw error;
   return data;
 }
+// ── Partners ─────────────────────────────────────────────────────────────────
+// The account named def.name for this business, created (with the next free code from def.codeFrom) if missing.
+async function ensureAccount(def, bizId, accounts) {
+  const mine = accounts.filter(a => a.business_id === bizId);
+  const hit = mine.find(a => a.name.trim().toLowerCase() === def.name.trim().toLowerCase());
+  if (hit) return hit.id;
+  const used = new Set(mine.map(a => String(a.code)));
+  let code = def.codeFrom; while (used.has(String(code))) code++;
+  const { data, error } = await supabase.from('accounts')
+    .insert({ business_id: bizId, code: String(code), name: def.name, group: def.group, sub_group: def.sub_group, description: def.description })
+    .select().single();
+  if (error) throw error;
+  accounts.push(data);
+  return data.id;
+}
+
+// Save a partner. make = { capital: true, drawings: true, loan: true } creates "Capital A/c – Name" etc. when the
+// partner doesn't have that account yet; data.loan_account_id can instead point at a loan account you already have.
+export async function savePartner(data, id, { accounts, make = {} }) {
+  const { PER_PARTNER } = await import('./partners.js');
+  const accs = [...accounts];
+  const row = { ...data };
+  const nm = row.name.trim();
+  if (make.capital && !row.capital_account_id) row.capital_account_id = await ensureAccount(PER_PARTNER.capital(nm), row.business_id, accs);
+  if (make.drawings && !row.drawings_account_id) row.drawings_account_id = await ensureAccount(PER_PARTNER.drawings(nm), row.business_id, accs);
+  if (make.loan && !row.loan_account_id) row.loan_account_id = await ensureAccount(PER_PARTNER.loan(nm), row.business_id, accs);
+  for (const k of ['capital_account_id', 'drawings_account_id', 'loan_account_id']) if (row[k] === '') row[k] = null;
+  if (id) must(await supabase.from('partners').update(row).eq('id', id), 'Partner save');
+  else must(await supabase.from('partners').insert(row), 'Partner save');
+}
+
+// Book a month for the planned rows (lib/partners.js planMonth). Skips rows already booked / with nothing to book.
+export async function bookPartnerMonth(rows, accounts, bizId) {
+  const { SHARED, linesFor, monthLabel } = await import('./partners.js');
+  const accs = [...accounts];
+  const ids = {
+    remuneration: await ensureAccount(SHARED.remuneration, bizId, accs),
+    interest: await ensureAccount(SHARED.interest, bizId, accs),
+    tds: await ensureAccount(SHARED.tds, bizId, accs),
+  };
+  let done = 0;
+  for (const r of rows) {
+    if (r.already || r.nothing || r.problems.length) continue;
+    const { data: dupe } = await supabase.from('journal_entries').select('id').eq('source', 'partner_month').eq('source_id', r.partner.id).eq('entry_date', r.date).limit(1);
+    if (dupe && dupe.length) continue;   // booked meanwhile (another tab)
+    const lines = linesFor(r, ids);
+    if (!lines.length) continue;
+    await saveJournal({
+      business_id: bizId, entry_date: r.date, reference: `PARTNER/${r.ym}`,
+      description: `Partner salary & interest – ${monthLabel(r.ym)} – ${r.partner.name}`,
+      narration: [r.salary && `Salary ${r.salary}`, r.intCap && `interest on capital ${r.intCap}`, r.intLoan && `interest on loan ${r.intLoan}`, r.tds && `TDS ${r.tds} (year so far ${r.yearTotal})`].filter(Boolean).join(', '),
+      source: 'partner_month', source_id: r.partner.id,
+    }, lines);
+    done++;
+  }
+  return done;
+}
+
 export async function deleteParty(id) {
   const { error } = await supabase.from('parties').delete().eq('id', id);
   if (error) throw error;
@@ -885,10 +953,14 @@ async function postBankTxnJournal(txnRow, accounts, bizId, overrideMapping) {
     return { journalId: null, mapping, skipped: true, skipReason: 'no_business_id' };
   }
   const bizAccounts = accounts.filter(a => a.business_id === bizId);
-  const findAcct = (name) => bizAccounts.find(a =>
-    a.name.toLowerCase().includes(name.toLowerCase()) ||
-    name.toLowerCase().includes(a.name.toLowerCase())
-  );
+  // The exact account first: "Drawings – Rushail" must not land in "Drawings" just because one
+  // name contains the other. Loose matching is only a fallback for the auto-classifier's names.
+  const findAcct = (name) => {
+    const n = String(name || '').trim().toLowerCase();
+    if (!n) return undefined;
+    return bizAccounts.find(a => a.name.trim().toLowerCase() === n)
+      || bizAccounts.find(a => a.name.toLowerCase().includes(n) || n.includes(a.name.toLowerCase()));
+  };
   const debitAcct = findAcct(mapping.debitAcct);
   const creditAcct = findAcct(mapping.creditAcct);
   if (!debitAcct || !creditAcct) {

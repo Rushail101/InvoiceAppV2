@@ -16,6 +16,7 @@ import { parseICICIXls, parseICICIPdf } from './BankImport.jsx';
 import { saveBankTxnsHeldBulk, setBankTxnGroup, postHeldBankTxn, postSplitBankTxn, dismissBankCredit, updateBankTxn, deleteBankTxn } from '../lib/db.js';
 import { bankLedgerIds } from '../lib/bankMatch.js';
 import { suggestGroups } from '../lib/bankLearn.js';
+import { partnerFor } from '../lib/partners.js';
 import { EPS, buildCoverage, creditRemaining, filterNewRows, txnDate, journalKeys, normName } from '../lib/bankLinks.js';
 
 const CATEGORIES = [
@@ -56,7 +57,7 @@ export function BankStatementView(props) {
   );
 }
 
-function GroupedTab({ bankAccounts, bankTransactions = [], parties = [], invoices = [], payments = [], accounts = [], journalEntries = [], bankLinks = [], activeBiz, reload }) {
+function GroupedTab({ bankAccounts, bankTransactions = [], parties = [], invoices = [], payments = [], accounts = [], journalEntries = [], bankLinks = [], partners = [], activeBiz, reload }) {
   const [search, setSearch] = useState('');
   const [pendingOnly, setPendingOnly] = useState(true);
   const [nameFilter, setNameFilter] = useState('all');     // all | unnamed | named
@@ -171,8 +172,21 @@ function GroupedTab({ bankAccounts, bankTransactions = [], parties = [], invoice
   }
 
   // The two accounts a group posts to: what you picked, else a default for its category.
+  // A partner's card (group name matches a partner): money out → their Drawings, money in → their loan (or capital).
+  function partnerOf(g) {
+    if (g.category !== 'owner') return null;
+    return partnerFor(g.name, partners.filter(p => p.active !== false)) || partnerFor(g.pending[0]?.description || g.txns?.[0]?.description || '', partners.filter(p => p.active !== false));
+  }
   function acctsFor(g) {
     if (accts[g.key]) return accts[g.key];
+    const pt = partnerOf(g);
+    if (pt) {
+      const nameOf = id => accounts.find(a => a.id === id)?.name || '';
+      const bank = accounts.some(a => a.business_id === bizOf(g) && a.name === 'Bank Account') ? 'Bank Account' : '';
+      const outAcct = nameOf(pt.drawings_account_id) || nameOf(pt.capital_account_id);
+      const inAcct = nameOf(pt.loan_account_id) || nameOf(pt.capital_account_id);
+      return g.paid >= g.received ? { dr: outAcct, cr: bank } : { dr: bank, cr: inAcct };
+    }
     if (INVOICE_CATS.has(g.category)) {
       const mine = accounts.filter(x => x.business_id === bizOf(g));
       const has = n => mine.some(x => x.name === n);
@@ -304,6 +318,11 @@ function GroupedTab({ bankAccounts, bankTransactions = [], parties = [], invoice
                 {g.txns.length === 1 ? g.txns[0].description : g.variants > 1 ? `Merged from ${g.variants} narration variations` : g.txns[0].description}
               </div>
 
+              {showPost && partnerOf(g) && !accts[g.key] && (
+                <div style={{ marginTop: 10, fontSize: 12, color: 'var(--text3)' }}>
+                  🤝 Partner {partnerOf(g).name}: money out goes to their Drawings, money in to their {partnerOf(g).loan_account_id ? 'loan' : 'capital'} account. Change the accounts if it was something else (e.g. capital introduced).
+                </div>
+              )}
               {showPost && isParty && (() => {
                 const o = openByParty.get(`${normName(g.name)}|${g.category}`);
                 return (

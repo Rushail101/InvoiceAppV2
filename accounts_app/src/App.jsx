@@ -11,6 +11,7 @@ import { CashFlowView } from './views/CashFlow.jsx';
 import { ChartOfAccountsView, JournalView, GeneralLedgerView, TrialBalanceView, BalanceSheetView, PLView } from './views/Accounting.jsx';
 import { AnalysisView } from './views/Analysis.jsx';
 import { JournalHealthView } from './views/JournalHealth.jsx';
+import { PartnersView } from './views/Partners.jsx';
 import { BankStatementView } from './views/BankStatement.jsx';
 import { CreditNotesView } from './views/CreditNotes.jsx';
 import { DebitNotesView } from './views/DebitNotes.jsx';
@@ -46,6 +47,7 @@ const NAV = [
   { id: 'accounts',    label: 'Chart of Accounts', icon: '📒', group: 'Accounting', keys: 'coa ledger accounts' },
   { id: 'journal',     label: 'Journal Vouchers',  icon: '📝', group: 'Accounting', keys: 'jv entries' },
   { id: 'ledger',      label: 'General Ledger',    icon: '📖', group: 'Accounting', keys: 'gl' },
+  { id: 'partners',    label: 'Partners',          icon: '🤝', group: 'Accounting', keys: 'partner salary remuneration drawings capital loan tds 194t' },
   { id: 'trial',       label: 'Trial Balance',     icon: '⚖',  group: 'Accounting', keys: 'tb' },
   { id: 'jhealth',     label: 'Journal Health',    icon: '🩺', group: 'Accounting', keys: 'missing repost' },
   { id: 'pl',          label: 'P&L Report',        icon: '📈', group: 'Reports', keys: 'profit loss income statement' },
@@ -243,7 +245,7 @@ function scopeToBusiness(data, home) {
   if (!home || data.businesses.length <= 1) return { ...data, businesses: home ? [home] : [] };
   const mine = r => !r.business_id || r.business_id === home.id;
   const out = { ...data, businesses: [home] };
-  for (const k of ['invoices', 'parties', 'expenses', 'payments', 'accounts', 'bankAccounts', 'items', 'challans', 'creditNotes', 'debitNotes', 'journalEntries']) {
+  for (const k of ['invoices', 'parties', 'expenses', 'payments', 'accounts', 'bankAccounts', 'items', 'challans', 'creditNotes', 'debitNotes', 'journalEntries', 'partners']) {
     out[k] = (data[k] || []).filter(mine);
   }
   const bankIds = new Set(out.bankAccounts.map(b => b.id));
@@ -659,7 +661,7 @@ function Dashboard({ invoices, expenses, payments, businesses, parties, creditNo
 const VIEW_NEEDS = {
   expenses: ['journal'], payments: ['journal'],
   bank: ['bankTxns', 'bankLinks', 'journal'],
-  journal: ['journal', 'bankTxns'], analysis: ['journal'], ledger: ['journal'], trial: ['journal'], accounts: ['journal'],
+  journal: ['journal', 'bankTxns'], analysis: ['journal'], ledger: ['journal'], partners: ['journal'], trial: ['journal'], accounts: ['journal'],
   balance: ['journal'], pl: ['journal'],
   cashflow: ['journal', 'bankTxns'], reconcile: ['journal', 'bankTxns'],
   jhealth: ['journal', 'bankTxns', 'bankLinks', 'reviewedDoubles'],
@@ -765,7 +767,7 @@ export default function App() {
   }
   const [data, setData] = useState({
     businesses: [], invoices: [], parties: [], expenses: [],
-    payments: [], accounts: [], journalEntries: [], journalLines: [],
+    payments: [], accounts: [], journalEntries: [], journalLines: [], partners: [], partnersReady: true,
     creditNotes: [], debitNotes: [], bankAccounts: [], bankTransactions: [], items: [], challans: [],
     invoiceItems: [], bankLinks: [], bankLinksReady: true, bankLinksError: '', reviewedDoubles: [], reviewedDoublesReady: true,
   });
@@ -886,7 +888,7 @@ export default function App() {
   const hiddenBusinesses = home ? data.businesses.length - 1 : 0;
   const { businesses, invoices, parties, expenses, payments,
     accounts, journalEntries, journalLines, creditNotes, debitNotes,
-    bankAccounts, bankTransactions, items, challans, invoiceItems, bankLinks, bankLinksReady, bankLinksError, reviewedDoubles, reviewedDoublesReady } = scoped;
+    bankAccounts, bankTransactions, items, challans, invoiceItems, bankLinks, bankLinksReady, bankLinksError, reviewedDoubles, reviewedDoublesReady, partners, partnersReady } = scoped;
 
   // true while the first load runs, or while this screen's big tables are still being fetched
   const loading = (dbConfigured && !coreReady) || coreLoading || !viewNeeds.every(g => heavyReady[g]);
@@ -1009,7 +1011,7 @@ export default function App() {
             )}
             {!loading && view === 'bank' && (
               <BankStatementView bankAccounts={bankAccounts} bankTransactions={bankTransactions} businesses={businesses} payments={payments} parties={parties}
-                invoices={invoices} accounts={accounts} journalEntries={journalEntries} bankLinks={bankLinks} bankLinksReady={bankLinksReady} {...cp} />
+                invoices={invoices} accounts={accounts} journalEntries={journalEntries} bankLinks={bankLinks} bankLinksReady={bankLinksReady} partners={partners} {...cp} />
             )}
             {!loading && view === 'statement' && (
               <PartyStatementView parties={parties} invoices={invoices} payments={payments} creditNotes={creditNotes} debitNotes={debitNotes} businesses={businesses} activeBiz={activeBiz} />
@@ -1023,6 +1025,7 @@ export default function App() {
             {!loading && view === 'export' && (
               <ExportView invoices={invoices} expenses={expenses} payments={payments} parties={parties} businesses={businesses} activeBiz={activeBiz} />
             )}
+            {!loading && view === 'partners' && <PartnersView partners={partners} partnersReady={partnersReady} accounts={accounts} journalEntries={journalEntries} journalLines={journalLines} {...cp} />}
             {!loading && view === 'accounts' && <ChartOfAccountsView accounts={accounts} journalLines={journalLines} {...cp} />}
             {!loading && view === 'journal' && (
               <JournalView journalEntries={journalEntries} journalLines={journalLines} accounts={accounts}

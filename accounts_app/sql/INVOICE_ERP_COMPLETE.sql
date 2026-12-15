@@ -1013,3 +1013,67 @@ BEGIN
 END $$;
 
 NOTIFY pgrst, 'reload schema';
+
+-- ── Bank links access (migration 009) ─────────────
+-- Fix: "new row violates row-level security policy for table bank_txn_links" when linking a
+-- bank payment. Supabase switched on row-level security for some newer tables with no rule
+-- that lets the app read or write them (same problem "Not a double" had).
+-- This adds the app's usual open rule ONLY to accounts_erp tables that have security on but
+-- no rule at all; tables that already have rules are left exactly as they are.
+-- Safe to run more than once.
+DO $$
+DECLARE t record;
+BEGIN
+  FOR t IN
+    SELECT c.relname
+    FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+    WHERE n.nspname = 'accounts_erp' AND c.relkind = 'r' AND c.relrowsecurity
+      AND NOT EXISTS (SELECT 1 FROM pg_policies p WHERE p.schemaname = 'accounts_erp' AND p.tablename = c.relname)
+  LOOP
+    EXECUTE format('CREATE POLICY %I ON accounts_erp.%I FOR ALL USING (true) WITH CHECK (true)', t.relname || '_all', t.relname);
+    EXECUTE format('GRANT ALL ON accounts_erp.%I TO anon, authenticated, service_role', t.relname);
+    RAISE NOTICE 'Opened for the app: accounts_erp.%', t.relname;
+  END LOOP;
+END $$;
+
+-- Make sure bank_txn_links is covered even if it had a rule that blocks writes.
+ALTER TABLE accounts_erp.bank_txn_links ENABLE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS "bank_txn_links_all" ON accounts_erp.bank_txn_links;
+CREATE POLICY "bank_txn_links_all" ON accounts_erp.bank_txn_links FOR ALL USING (true) WITH CHECK (true);
+GRANT ALL ON accounts_erp.bank_txn_links TO anon, authenticated, service_role;
+
+-- Which tables are now open to the app (for your reference):
+SELECT tablename, policyname FROM pg_policies WHERE schemaname = 'accounts_erp' ORDER BY tablename;
+
+-- ── Partners (migration 010) ─────────────
+-- 010 · Partners: salary (remuneration), interest, TDS, drawings and loans per partner.
+-- Used by the Partners page in the finance ERP. Safe to run more than once.
+
+CREATE TABLE IF NOT EXISTS accounts_erp.partners (
+  id                  uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  business_id         uuid REFERENCES accounts_erp.businesses(id) ON DELETE CASCADE,
+  name                text NOT NULL,
+  pan                 text,
+  share_pct           numeric(6,2) DEFAULT 0,          -- profit-sharing ratio, as in the deed
+  monthly_salary      numeric(12,2) DEFAULT 0,         -- remuneration per month, as in the deed
+  working             boolean DEFAULT true,            -- only working partners' salary is deductible
+  capital_interest_pct numeric(5,2) DEFAULT 0,         -- interest on capital, % a year (deed; max 12)
+  loan_interest_pct   numeric(5,2) DEFAULT 0,          -- interest on the partner's loan, % a year
+  bank_names          text,                            -- names this partner shows up as in bank narrations
+  capital_account_id  uuid REFERENCES accounts_erp.accounts(id) ON DELETE SET NULL,
+  drawings_account_id uuid REFERENCES accounts_erp.accounts(id) ON DELETE SET NULL,
+  loan_account_id     uuid REFERENCES accounts_erp.accounts(id) ON DELETE SET NULL,
+  active              boolean DEFAULT true,
+  notes               text,
+  created_at          timestamptz DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_partners_business ON accounts_erp.partners(business_id);
+
+-- Supabase switches row-level security on for new tables; let the app use this one
+-- (same open rule as the app's other tables).
+ALTER TABLE accounts_erp.partners ENABLE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS "partners_all" ON accounts_erp.partners;
+CREATE POLICY "partners_all" ON accounts_erp.partners FOR ALL USING (true) WITH CHECK (true);
+GRANT ALL ON accounts_erp.partners TO anon, authenticated, service_role;
+
+NOTIFY pgrst, 'reload schema';
