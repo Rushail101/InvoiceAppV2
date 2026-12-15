@@ -405,7 +405,12 @@ export async function deleteInvoice(id) {
   const pays = must(await supabase.from('payments').select('id').eq('invoice_id', id), 'Loading invoice payments') || [];
   await deleteJournalsFor('payment', pays.map(p => p.id));
   await deleteJournalsFor('purchase_bill', id);
+  const { data: row } = await supabase.from('invoices').select('attachment_path').eq('id', id).maybeSingle();
+  // The database also removes them with the invoice; doing it here doesn't depend on that.
+  if (pays.length) must(await supabase.from('payments').delete().in('id', pays.map(p => p.id)), 'Deleting the invoice\'s payments');
   must(await supabase.from('invoices').delete().eq('id', id), 'Invoice delete');
+  // the supplier's bill file, if one was attached (best effort)
+  if (row?.attachment_path) { try { await supabase.storage.from('expense-attachments').remove([row.attachment_path]); } catch (_) { /* keep going */ } }
 }
 
 export async function cancelInvoice(id) {

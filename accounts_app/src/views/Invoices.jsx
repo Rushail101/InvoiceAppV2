@@ -813,6 +813,20 @@ export function InvoicesView({ invoices, businesses, parties, activeBiz, reload,
     // be hard-deleted.
     const hasPayments = (paysByInv[id] || []).length > 0;
     try {
+      // A purchase bill is your copy of the supplier's document: one entered by mistake (or
+      // cancelled) can be deleted, unless its input GST is already in a filed return.
+      if (inv?.type === 'purchase' && !inv.gst_filed) {
+        const pays = paysByInv[id] || [];
+        const paidAmt = pays.reduce((t, p) => t + Number(p.amount || 0), 0);
+        const what = pays.length
+          ? `\n\nThis also deletes its ${pays.length} payment${pays.length === 1 ? '' : 's'} (${fmt(paidAmt)}) and their journal entries. Bank rows they were linked to go back to waiting, so you can link them to the right bill.`
+          : '';
+        if (!confirm(`Delete purchase bill ${inv.invoice_number || ''} from ${partyName(inv.party_id) || 'this supplier'}?${what}\n\nThis can't be undone.`)) return;
+        await deleteInvoice(id);
+        toast(`${inv.invoice_number || 'Bill'} deleted`, 'success');
+        reload();
+        return;
+      }
       if (inv?.gst_filed || ['sent', 'paid', 'partially_paid'].includes(inv?.status)) {
         if (!confirm(`${inv.invoice_number} has already been issued${inv.gst_filed ? ' and marked GST-filed' : ''} — it can't be deleted.\n\nCancel it instead? (keeps the record and number, marks it void; raise a credit note if goods/money need to be reversed)`)) return;
         await cancelInvoice(id);
@@ -971,7 +985,9 @@ export function InvoicesView({ invoices, businesses, parties, activeBiz, reload,
                       <button className="btn btn-ghost btn-sm" onClick={() => dlPDF(inv)} title="Download / print PDF">PDF</button>
                       {!cancelled && <button className="btn btn-ghost btn-sm" onClick={() => openEdit(inv)}>Edit</button>}
                       {!purchaseMode && !isProforma && ['sent', 'paid', 'partially_paid'].includes(inv.status) && <button className="btn btn-ghost btn-sm" title="Raise a credit note against this invoice (return / price correction)" onClick={() => openCreditNote(inv)}>↩ CN</button>}
-                      {!cancelled && <button className="btn btn-danger btn-sm" onClick={() => del(inv.id)} title={['sent', 'paid', 'partially_paid'].includes(inv.status) || inv.gst_filed ? 'Issued documents are cancelled, not deleted' : 'Delete'}>{['sent', 'paid', 'partially_paid'].includes(inv.status) || inv.gst_filed ? 'Cancel' : 'Del'}</button>}
+                      {purchaseMode && !inv.gst_filed
+                        ? <button className="btn btn-danger btn-sm" onClick={() => del(inv.id)} title="Delete this bill, with its payments and their journal entries">Del</button>
+                        : !cancelled && <button className="btn btn-danger btn-sm" onClick={() => del(inv.id)} title={['sent', 'paid', 'partially_paid'].includes(inv.status) || inv.gst_filed ? 'Issued documents are cancelled, not deleted' : 'Delete'}>{['sent', 'paid', 'partially_paid'].includes(inv.status) || inv.gst_filed ? 'Cancel' : 'Del'}</button>}
                     </div>
                   </td>
                 </tr>
