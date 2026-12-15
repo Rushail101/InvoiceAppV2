@@ -578,8 +578,22 @@ export async function recordReceiptFromBank({ txn, invoice, amount, hasJournal, 
     reference: txn.reference || '',
     notes: hasJournal ? AUTO_IMPORT_NOTE : 'Linked from bank statement',
   };
-  let payment;
-  if (hasJournal) {
+  // A payment made by an earlier Link press whose link didn't save (e.g. blocked by the database):
+  // same bill, amount and date, made from the bank, and not linked to anything. Reuse it, so
+  // pressing Link again doesn't record the payment twice.
+  let payment = null;
+  {
+    const { data: cands } = await supabase.from('payments').select('*')
+      .eq('invoice_id', invoice.id).eq('payment_date', rec.payment_date).in('notes', [AUTO_IMPORT_NOTE, 'Linked from bank statement']);
+    for (const c of cands || []) {
+      if (Math.abs(Number(c.amount) - amt) > 0.005) continue;
+      const { data: l } = await supabase.from('bank_txn_links').select('id').eq('payment_id', c.id).limit(1);
+      if (!l || !l.length) { payment = c; break; }
+    }
+  }
+  const reused = !!payment;
+  if (payment) { /* already recorded */ }
+  else if (hasJournal) {
     const { data, error } = await supabase.from('payments').insert(rec).select().single();
     if (error) throw error;
     payment = data;
@@ -593,10 +607,10 @@ export async function recordReceiptFromBank({ txn, invoice, amount, hasJournal, 
   try {
     [link] = await addBankLinks([{ bank_txn_id: txn.id, payment_id: payment.id, amount: amt, source: 'created' }]);
   } catch (e) {
-    throw new Error(`Payment was recorded but could not be linked (${e.message}). It will show up under payments not in bank — link it there.`);
+    throw new Error(`The payment was saved but couldn't be linked to the bank row (${e.message}). Once that's fixed, press Link again: it reuses this payment instead of recording it twice.`);
   }
   if (invoice.status !== 'proforma') {
-    const already = allPayments.filter(p => p.invoice_id === invoice.id).reduce((t, p) => t + Number(p.amount), 0);
+    const already = allPayments.filter(p => p.invoice_id === invoice.id && !(reused && p.id === payment.id)).reduce((t, p) => t + Number(p.amount), 0);
     await updateInvoiceStatus(invoice.id, already + amt >= Number(invoice.total) - 0.01 ? 'paid' : 'partially_paid');
   }
   return { payment, link };
