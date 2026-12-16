@@ -13,7 +13,8 @@
 import { useState, useMemo } from 'react';
 import { fmt, fmtDate } from '../lib/constants.js';
 import { EmptyState, StatCard } from '../components/ui.jsx';
-import { repostExpenseJournal, repostPaymentJournal, repostBankTxnJournal, linkBankTxnToEntry, markNotDouble, deletePaymentAndRecalc, deleteExpense, deleteJournal } from '../lib/db.js';
+import { repostExpenseJournal, repostPaymentJournal, repostBankTxnJournal, linkBankTxnToEntry, markNotDouble, deletePaymentAndRecalc, deleteExpense, deleteJournal, fixBillLinkEntry } from '../lib/db.js';
+import { findBillLinksOffPayable } from '../lib/billLinkCheck.js';
 import { findBookedTwice, doubleHint, pairKey } from '../lib/bankMatch.js';
 import { tallyExpense, tallyPayment } from '../lib/tally.js';
 
@@ -69,6 +70,21 @@ export function JournalHealthView({
     // A row linked to one of your own entries (matched_journal_id) is booked through that entry.
     return bankTransactions.filter(t => bizBankAccountIds.has(t.bank_account_id) && !postedKeys.has(`bank_import:${t.id}`) && !linkedBankIds.has(t.id) && !t.matched_journal_id && !t.pending_link && !t.link_dismissed);
   }, [bankTransactions, bankAccounts, activeBiz, journalEntries, bankLinks]);
+
+  // Bank rows linked to a purchase bill whose Bank-page entry still debits an expense (cost counted twice).
+  const offPayable = useMemo(() => findBillLinksOffPayable({ bankLinks, payments, invoices, journalEntries, journalLines, accounts, bizId: activeBiz || null }),
+    [bankLinks, payments, invoices, journalEntries, journalLines, accounts, activeBiz]);
+  const [billMsg, setBillMsg] = useState('');
+  async function fixBillLinks(list) {
+    setBulkBusy(true); setBillMsg('');
+    let n = 0, amt = 0; const fails = [];
+    for (const x of list) {
+      try { const r = await fixBillLinkEntry(x.txnId, x.entry.business_id); if (r.moved) { n++; amt += r.moved; } } catch (e) { fails.push(e.message || String(e)); }
+    }
+    setBillMsg(`Fixed ${n} entr${n === 1 ? 'y' : 'ies'} (${fmt(amt)} moved to Accounts Payable).${fails.length ? ` ${fails.length} failed: ${fails[0]}` : ''}`);
+    setBulkBusy(false);
+    reload();
+  }
 
   // Money booked twice: a bank import + your own entry for the same bank movement.
   const reviewedSet = useMemo(() => new Set(reviewedDoubles.map(r => pairKey(r.journal_a, r.journal_b))), [reviewedDoubles]);
@@ -256,6 +272,42 @@ export function JournalHealthView({
                     </td>
                     <td className="r mono" style={{ color: 'var(--red)' }}>{fmt(d.amount)}</td>
                     <td><button className="btn btn-ghost btn-sm" disabled={busyId === d.bankEntry.id || bulkBusy} onClick={() => fixDouble(d)}>{busyId === d.bankEntry.id ? 'Fixing…' : 'Fix'}</button></td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
+
+      {offPayable.length > 0 && (
+        <div className="card" style={{ marginBottom: 18, borderColor: 'var(--amber)' }}>
+          <div className="card-head" style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+            <span>🧾 Bill payments counted as an expense too ({offPayable.length}) · {fmt(offPayable.reduce((t, x) => t + x.amount, 0))}</span>
+            <button className="btn btn-primary btn-sm" style={{ marginLeft: 'auto' }} onClick={() => fixBillLinks(offPayable)} disabled={bulkBusy}>
+              {bulkBusy ? 'Fixing…' : `Fix all ${offPayable.length}`}
+            </button>
+          </div>
+          <p style={{ fontSize: 12, color: 'var(--text2)', lineHeight: 1.6, margin: '0 0 10px' }}>
+            These bank payments were booked on the Bank page to an expense account and later linked to a purchase bill.
+            The bill already records the cost, so the cost is counted twice and the bill still looks owed in Accounts Payable.
+            <strong style={{ color: 'var(--text)' }}> Fix</strong> moves the linked amount in that bank entry from the expense to Accounts Payable. Nothing else changes.
+          </p>
+          {billMsg && <p style={{ fontSize: 12, color: 'var(--green)', margin: '0 0 8px' }}>{billMsg}</p>}
+          <div className="table-wrap">
+            <table>
+              <thead><tr><th>Bank entry</th><th>Linked to</th><th>Booked to</th><th className="r">Amount</th><th></th></tr></thead>
+              <tbody>
+                {offPayable.map(x => (
+                  <tr key={x.txnId}>
+                    <td style={{ fontSize: 11 }}>
+                      <div className="mono">{fmtDate(x.entry.entry_date)} · {x.entry.reference || '—'}</div>
+                      <div style={{ color: 'var(--text3)', maxWidth: 330, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }} title={x.entry.narration || x.entry.description}>{x.entry.narration || x.entry.description}</div>
+                    </td>
+                    <td style={{ fontSize: 12 }}>{x.bills.join(', ')}</td>
+                    <td style={{ fontSize: 12 }}>{x.fromAccount} → <b>Accounts Payable</b></td>
+                    <td className="r mono">{fmt(x.amount)}</td>
+                    <td><button className="btn btn-ghost btn-sm" disabled={bulkBusy} onClick={() => fixBillLinks([x])}>Fix</button></td>
                   </tr>
                 ))}
               </tbody>

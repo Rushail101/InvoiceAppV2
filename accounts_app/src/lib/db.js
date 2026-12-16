@@ -642,6 +642,40 @@ export async function dismissBankCredit(id, dismissed, note = null) {
 //     false -> payment is saved the normal way, with its Dr Bank / Cr Sales Revenue entry.
 // Invoice status: a normal invoice becomes partially_paid / paid. A proforma stays a proforma —
 // converting it to a tax invoice is still done from the Proforma screen.
+// A bank row linked to purchase bill(s) whose Bank-page entry debits an expense: move what was linked
+// onto Accounts Payable (see lib/billLinkCheck.js). Only moves what's still missing, so it's safe to repeat.
+export async function fixBillLinkEntry(txnId, bizId) {
+  const { data: entry } = await supabase.from('journal_entries').select('*').eq('source', 'bank_import').eq('source_id', txnId).limit(1).maybeSingle();
+  if (!entry) return { moved: 0, reason: 'no_bank_entry' };
+  const ap = await findAccount(bizId || entry.business_id, 'Accounts Payable');
+  if (!ap) return { moved: 0, reason: 'no_accounts_payable' };
+  const { data: links } = await supabase.from('bank_txn_links').select('amount, payment_id').eq('bank_txn_id', txnId);
+  const payIds = (links || []).map(l => l.payment_id);
+  if (!payIds.length) return { moved: 0, reason: 'not_linked' };
+  const { data: pays } = await supabase.from('payments').select('id, invoice_id').in('id', payIds);
+  const invIds = [...new Set((pays || []).map(p => p.invoice_id).filter(Boolean))];
+  const { data: invs } = invIds.length ? await supabase.from('invoices').select('id, type').in('id', invIds) : { data: [] };
+  const { data: own } = await supabase.from('journal_entries').select('source_id').eq('source', 'payment').in('source_id', payIds);
+  const purchase = new Set((invs || []).filter(i => i.type === 'purchase').map(i => i.id));
+  const hasOwn = new Set((own || []).map(e => e.source_id));
+  const payInv = new Map((pays || []).map(p => [p.id, p.invoice_id]));
+  const linked = (links || []).filter(l => purchase.has(payInv.get(l.payment_id)) && !hasOwn.has(l.payment_id)).reduce((s, l) => s + Number(l.amount || 0), 0);
+  const { data: lines } = await supabase.from('journal_lines').select('*').eq('journal_id', entry.id);
+  const apDebit = (lines || []).filter(l => l.type === 'debit' && l.account_id === ap.id).reduce((s, l) => s + Number(l.amount || 0), 0);
+  let short = Math.round((linked - apDebit) * 100) / 100;
+  if (short <= 0.005) return { moved: 0, reason: 'already_on_payable' };
+  const from = (lines || []).filter(l => l.type === 'debit' && l.account_id !== ap.id).sort((a, b) => Number(b.amount) - Number(a.amount))[0];
+  if (!from) return { moved: 0, reason: 'nothing_to_move' };
+  const move = Math.min(short, Number(from.amount));
+  if (Math.abs(Number(from.amount) - move) < 0.005) {
+    must(await supabase.from('journal_lines').update({ account_id: ap.id }).eq('id', from.id), 'Moving the bank entry to Accounts Payable');
+  } else {
+    must(await supabase.from('journal_lines').update({ amount: Math.round((Number(from.amount) - move) * 100) / 100 }).eq('id', from.id), 'Moving the bank entry to Accounts Payable');
+    must(await supabase.from('journal_lines').insert({ journal_id: entry.id, account_id: ap.id, type: 'debit', amount: move, narration: 'Paid against purchase bill' }), 'Moving the bank entry to Accounts Payable');
+  }
+  return { moved: move };
+}
+
 export async function recordReceiptFromBank({ txn, invoice, amount, hasJournal, allPayments = [] }) {
   const amt = Math.round(Number(amount) * 100) / 100;
   if (!(amt > 0)) throw new Error('Enter an amount greater than zero.');
@@ -681,6 +715,11 @@ export async function recordReceiptFromBank({ txn, invoice, amount, hasJournal, 
     [link] = await addBankLinks([{ bank_txn_id: txn.id, payment_id: payment.id, amount: amt, source: 'created' }]);
   } catch (e) {
     throw new Error(`The payment was saved but couldn't be linked to the bank row (${e.message}). Once that's fixed, press Link again: it reuses this payment instead of recording it twice.`);
+  }
+  // The bank row was already booked on the Bank page (no payment entry of its own here): make sure that
+  // entry pays off the bill (Accounts Payable) rather than counting the purchase as an expense again.
+  if (invoice.type === 'purchase' && hasJournal) {
+    try { await fixBillLinkEntry(txn.id, invoice.business_id); } catch (e) { console.warn('fixBillLinkEntry', e); }
   }
   if (invoice.status !== 'proforma') {
     const already = allPayments.filter(p => p.invoice_id === invoice.id && !(reused && p.id === payment.id)).reduce((t, p) => t + Number(p.amount), 0);
