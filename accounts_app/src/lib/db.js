@@ -676,6 +676,119 @@ export async function fixBillLinkEntry(txnId, bizId) {
   return { moved: move };
 }
 
+// ── Fix a wrong payment on an invoice / bill ───────────────────────────────────
+// Status from what's actually saved: paid / partly paid / back to 'sent' when nothing is left.
+async function recalcInvoiceStatus(invoiceId) {
+  const { data: inv } = await supabase.from('invoices').select('*').eq('id', invoiceId).maybeSingle();
+  if (!inv || ['proforma', 'cancelled', 'draft'].includes(inv.status)) return;
+  const { data: pays } = await supabase.from('payments').select('amount').eq('invoice_id', invoiceId);
+  const paid = (pays || []).reduce((t, p) => t + Number(p.amount || 0), 0);
+  const status = !(pays || []).length ? 'sent' : paid >= Number(inv.total) - 0.01 ? 'paid' : 'partially_paid';
+  if (status !== inv.status) await updateInvoiceStatus(inv.id, status);
+}
+
+// After a bill payment is unlinked from a bank row: undo what linking did to that row's Bank-page entry.
+//  • entry only pays bills (Accounts Payable) and nothing is linked any more → entry removed, row back to waiting
+//  • otherwise the amount no longer linked moves back from Accounts Payable to the entry's other debit line
+//    (or Raw Materials if there is none)
+//  • row had no entry of its own (the payment carried it) → row back to waiting on the Bank page
+async function releaseBankRow(txnId, bizId) {
+  const { data: rest } = await supabase.from('bank_txn_links').select('amount, payment_id').eq('bank_txn_id', txnId);
+  const { data: entry } = await supabase.from('journal_entries').select('*').eq('source', 'bank_import').eq('source_id', txnId).limit(1).maybeSingle();
+  if (!entry) {
+    if (!(rest || []).length) await supabase.from('bank_transactions').update({ pending_link: true, journal_posted: false }).eq('id', txnId);
+    return { back: !(rest || []).length };
+  }
+  const ap = await findAccount(bizId || entry.business_id, 'Accounts Payable');
+  const { data: lines } = await supabase.from('journal_lines').select('*').eq('journal_id', entry.id);
+  const apLines = (lines || []).filter(l => ap && l.account_id === ap.id && l.type === 'debit');
+  const apDebit = apLines.reduce((t, l) => t + Number(l.amount || 0), 0);
+  if (!apDebit) return { back: false };
+  // what is still linked to purchase bills without their own payment entry
+  let stillLinked = 0;
+  const payIds = (rest || []).map(l => l.payment_id);
+  if (payIds.length) {
+    const { data: pays } = await supabase.from('payments').select('id, invoice_id').in('id', payIds);
+    const invIds = [...new Set((pays || []).map(p => p.invoice_id).filter(Boolean))];
+    const { data: invs } = invIds.length ? await supabase.from('invoices').select('id, type').in('id', invIds) : { data: [] };
+    const { data: own } = await supabase.from('journal_entries').select('source_id').eq('source', 'payment').in('source_id', payIds);
+    const purchase = new Set((invs || []).filter(i => i.type === 'purchase').map(i => i.id));
+    const hasOwn = new Set((own || []).map(e => e.source_id));
+    const payInv = new Map((pays || []).map(p => [p.id, p.invoice_id]));
+    stillLinked = (rest || []).filter(l => purchase.has(payInv.get(l.payment_id)) && !hasOwn.has(l.payment_id)).reduce((t, l) => t + Number(l.amount || 0), 0);
+  }
+  let excess = Math.round((apDebit - stillLinked) * 100) / 100;
+  if (excess <= 0.005) return { back: false };
+  const others = (lines || []).filter(l => l.type === 'debit' && !(ap && l.account_id === ap.id));
+  if (!others.length && stillLinked <= 0.005) {
+    await deleteJournal(entry.id);
+    await supabase.from('bank_transactions').update({ pending_link: true, journal_posted: false }).eq('id', txnId);
+    return { back: true };
+  }
+  // shrink the Accounts Payable line(s) by the excess …
+  for (const l of apLines.sort((a, b) => Number(a.amount) - Number(b.amount))) {
+    if (excess <= 0.005) break;
+    const take = Math.min(excess, Number(l.amount));
+    if (Math.abs(Number(l.amount) - take) < 0.005) must(await supabase.from('journal_lines').delete().eq('id', l.id), 'Releasing the bank entry');
+    else must(await supabase.from('journal_lines').update({ amount: Math.round((Number(l.amount) - take) * 100) / 100 }).eq('id', l.id), 'Releasing the bank entry');
+    excess = Math.round((excess - take) * 100) / 100;
+  }
+  // … and give it back to where it was booked
+  const back = Math.round((apDebit - stillLinked) * 100) / 100;
+  const to = others.sort((a, b) => Number(b.amount) - Number(a.amount))[0];
+  if (to) must(await supabase.from('journal_lines').update({ amount: Math.round((Number(to.amount) + back) * 100) / 100 }).eq('id', to.id), 'Releasing the bank entry');
+  else {
+    const rm = await findAccount(bizId || entry.business_id, 'Raw Materials');
+    if (rm) must(await supabase.from('journal_lines').insert({ journal_id: entry.id, account_id: rm.id, type: 'debit', amount: back, narration: 'No longer linked to a bill' }), 'Releasing the bank entry');
+  }
+  return { back: false };
+}
+
+// Remove a payment from an invoice / bill: its own journal entry goes, links to bank rows are removed and
+// those rows are released (see releaseBankRow), and the invoice's status is worked out again.
+export async function removeInvoicePayment(payment) {
+  const { data: links } = await supabase.from('bank_txn_links').select('id, bank_txn_id').eq('payment_id', payment.id);
+  if ((links || []).length) must(await supabase.from('bank_txn_links').delete().eq('payment_id', payment.id), 'Removing the bank link');
+  await deletePayment(payment.id);
+  const { data: inv } = await supabase.from('invoices').select('business_id').eq('id', payment.invoice_id).maybeSingle();
+  let released = 0;
+  for (const l of links || []) { const r = await releaseBankRow(l.bank_txn_id, inv?.business_id); if (r.back) released++; }
+  if (payment.invoice_id) await recalcInvoiceStatus(payment.invoice_id);
+  return { unlinked: (links || []).length, released };
+}
+
+// Change a payment typed in by hand: amount / date / method / reference. Its journal entry is redone.
+export async function updateInvoicePayment(payment, patch, invoices) {
+  const upd = {};
+  for (const k of ['amount', 'payment_date', 'method', 'reference', 'notes']) if (k in patch) upd[k] = patch[k];
+  if ('amount' in upd) { upd.amount = Math.round(Number(upd.amount) * 100) / 100; if (!(upd.amount > 0)) throw new Error('Amount must be more than zero.'); }
+  must(await supabase.from('payments').update(upd).eq('id', payment.id), 'Payment update');
+  const { data: own } = await supabase.from('journal_entries').select('id').eq('source', 'payment').eq('source_id', payment.id).limit(1);
+  if ((own || []).length) {
+    await deleteJournalsFor('payment', payment.id);
+    await repostPaymentJournal({ ...payment, ...upd }, invoices);
+  }
+  if (payment.invoice_id) await recalcInvoiceStatus(payment.invoice_id);
+}
+
+// Change how much of a bank row a linked payment uses: unlink it, then link the new amount again.
+export async function relinkInvoicePayment(payment, newAmount, invoice) {
+  const { data: link } = await supabase.from('bank_txn_links').select('bank_txn_id').eq('payment_id', payment.id).limit(1).maybeSingle();
+  if (!link) throw new Error('This payment isn\'t linked to a bank row.');
+  const { data: txn } = await supabase.from('bank_transactions').select('*').eq('id', link.bank_txn_id).single();
+  const { data: others } = await supabase.from('bank_txn_links').select('amount, payment_id').eq('bank_txn_id', txn.id);
+  const usedElsewhere = (others || []).filter(l => l.payment_id !== payment.id).reduce((t, l) => t + Number(l.amount || 0), 0);
+  const room = Math.round((Number(txn.amount) - usedElsewhere) * 100) / 100;
+  const amt = Math.round(Number(newAmount) * 100) / 100;
+  if (!(amt > 0)) throw new Error('Amount must be more than zero.');
+  if (amt > room + 0.005) throw new Error(`Only ${room.toFixed(2)} of that bank payment is free to link.`);
+  await removeInvoicePayment(payment);
+  const { data: entry } = await supabase.from('journal_entries').select('id').eq('source', 'bank_import').eq('source_id', txn.id).limit(1);
+  const { data: inv } = await supabase.from('invoices').select('*').eq('id', invoice.id).single();
+  const { data: pays } = await supabase.from('payments').select('*').eq('invoice_id', invoice.id);
+  return recordReceiptFromBank({ txn, invoice: inv, amount: amt, hasJournal: !!(entry || []).length, allPayments: pays || [] });
+}
+
 export async function recordReceiptFromBank({ txn, invoice, amount, hasJournal, allPayments = [] }) {
   const amt = Math.round(Number(amount) * 100) / 100;
   if (!(amt > 0)) throw new Error('Enter an amount greater than zero.');
@@ -716,6 +829,8 @@ export async function recordReceiptFromBank({ txn, invoice, amount, hasJournal, 
   } catch (e) {
     throw new Error(`The payment was saved but couldn't be linked to the bank row (${e.message}). Once that's fixed, press Link again: it reuses this payment instead of recording it twice.`);
   }
+  // A linked row is settled: it no longer waits on the Bank page.
+  await supabase.from('bank_transactions').update({ pending_link: false }).eq('id', txn.id);
   // The bank row was already booked on the Bank page (no payment entry of its own here): make sure that
   // entry pays off the bill (Accounts Payable) rather than counting the purchase as an expense again.
   if (invoice.type === 'purchase' && hasJournal) {

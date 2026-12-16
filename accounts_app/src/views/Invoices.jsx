@@ -568,7 +568,7 @@ export function InvoiceModal({ onClose, onSave, businesses, parties, catalogItem
 }
 
 // ─── PAYMENT MODAL ─────────────────────────────────────────────────────────────
-export function PaymentModal({ onClose, onSave, invoice, existingPayments, parties = [], allPayments = [], creditNotes = [], onLinked }) {
+export function PaymentModal({ onClose, onSave, invoice, existingPayments, parties = [], allPayments = [], creditNotes = [], onLinked, onChanged }) {
   const [linkOpen, setLinkOpen] = useState(false);
   const totalPaid = existingPayments.reduce((s, p) => s + Number(p.amount), 0);
   // TDS the customer withheld and credit notes against this invoice also reduce what's left to collect.
@@ -622,7 +622,7 @@ export function PaymentModal({ onClose, onSave, invoice, existingPayments, parti
           </div>
         );
       })()}
-      <PayHistory payments={existingPayments} invoiceTotal={Number(invoice.total) - tds - cnTotal} />
+      <PaymentsManager payments={existingPayments} invoice={invoice} invoiceTotal={Number(invoice.total) - tds - cnTotal} onChanged={onChanged} />
       {(tds > 0 || cnTotal > 0) && (
         <div className="hint" style={{ marginTop: 6 }}>
           Balance already allows for {tds > 0 ? `TDS of ${fmt(tds)}` : ''}{tds > 0 && cnTotal > 0 ? ' and ' : ''}{cnTotal > 0 ? `credit notes of ${fmt(cnTotal)}` : ''}.
@@ -982,6 +982,7 @@ export function InvoicesView({ invoices, businesses, parties, activeBiz, reload,
                       {inv.status === 'proforma' && <button className="btn btn-warning btn-sm" title="Manually assign invoice number now" onClick={() => convertProforma(inv)}>→ Invoice</button>}
                       {purchaseMode && inv.attachment_path && <button className="btn btn-ghost btn-sm" title="Open the supplier's bill" aria-label="Open attached bill" onClick={() => openFile(inv.attachment_path)}>📎</button>}
                       {!['paid', 'cancelled'].includes(inv.status) && bal > 0.01 && <button className="btn btn-ghost btn-sm" title={purchaseMode ? 'Record a payment to the supplier' : 'Record a payment received'} onClick={() => setPayInv(inv)}>💰 {isProforma ? 'Advance' : 'Pay'}</button>}
+                      {!(!['paid', 'cancelled'].includes(inv.status) && bal > 0.01) && (paysByInv[inv.id] || []).length > 0 && <button className="btn btn-ghost btn-sm" title="See, change or unlink the payments on this one" onClick={() => setPayInv(inv)}>💰 Payments</button>}
                       <button className="btn btn-ghost btn-sm" onClick={() => dlPDF(inv)} title="Download / print PDF">PDF</button>
                       {!cancelled && <button className="btn btn-ghost btn-sm" onClick={() => openEdit(inv)}>Edit</button>}
                       {!purchaseMode && !isProforma && ['sent', 'paid', 'partially_paid'].includes(inv.status) && <button className="btn btn-ghost btn-sm" title="Raise a credit note against this invoice (return / price correction)" onClick={() => openCreditNote(inv)}>↩ CN</button>}
@@ -1096,9 +1097,109 @@ export function InvoicesView({ invoices, businesses, parties, activeBiz, reload,
       {showPF && <InvoiceModal onClose={() => setShowPF(false)} onSave={handleSave} businesses={businesses} parties={parties} editData={null} allInvoices={invoices} isProforma={true} catalogItems={catalogItems} activeBiz={activeBiz} />}
       {payInv && <PaymentModal onClose={() => setPayInv(null)} onSave={handlePayment} invoice={payInv} existingPayments={paysByInv[payInv.id] || []}
         creditNotes={cnsByInv[payInv.id] || []}
-        parties={parties} allPayments={payments} onLinked={(amt, date) => afterPayment(payInv.id, amt, date, { skipStatus: true })} />}
+        parties={parties} allPayments={payments} onLinked={(amt, date) => afterPayment(payInv.id, amt, date, { skipStatus: true })} onChanged={() => reload()} />}
       {cnFor && <CreditNoteModal onClose={() => setCnFor(null)} onSave={saveCN} businesses={businesses} parties={parties} invoices={invoices}
         creditNotes={creditNotes} preInvoice={cnFor.inv} initialItems={cnFor.items} activeBiz={activeBiz} />}
     </>
+  );
+}
+
+// The payments on an invoice / bill, each with a way to fix it: linked ones can be unlinked or have their
+// amount changed; typed-in ones edited or deleted. The books (journal entries, bank rows, status) follow.
+function PaymentsManager({ payments, invoice, invoiceTotal, onChanged = () => {} }) {
+  const [links, setLinks] = useState(null);      // payment_id -> { txn }
+  const [busy, setBusy] = useState('');
+  const [err, setErr] = useState('');
+  const [editing, setEditing] = useState(null);  // { p, amount, payment_date, method, reference }
+  const ids = payments.map(p => p.id).join(',');
+  useEffect(() => {
+    let off = false;
+    (async () => {
+      if (!payments.length) { setLinks({}); return; }
+      const { supabase } = await import('../lib/db.js');
+      const { data: ls } = await supabase.from('bank_txn_links').select('payment_id, bank_txn_id, amount').in('payment_id', payments.map(p => p.id));
+      const tids = [...new Set((ls || []).map(l => l.bank_txn_id))];
+      const { data: txns } = tids.length ? await supabase.from('bank_transactions').select('id, txn_date, description, amount').in('id', tids) : { data: [] };
+      const tById = new Map((txns || []).map(t => [t.id, t]));
+      const m = {};
+      for (const l of ls || []) m[l.payment_id] = { txn: tById.get(l.bank_txn_id), amount: l.amount };
+      if (!off) setLinks(m);
+    })().catch(() => !off && setLinks({}));
+    return () => { off = true; };
+  }, [ids]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  if (!payments.length) return null;
+  const totalPaid = payments.reduce((s, p) => s + Number(p.amount), 0);
+  const isBill = invoice.type === 'purchase';
+
+  async function run(key, fn, ok) {
+    setBusy(key); setErr('');
+    try { await fn(); toast(ok, 'success'); setEditing(null); onChanged(); }
+    catch (e) { setErr(e.message || String(e)); }
+    setBusy('');
+  }
+  async function remove(p) {
+    const linked = links?.[p.id];
+    const msg = linked
+      ? `Unlink this ${fmt(p.amount)} payment from the bank row and remove it from ${invoice.invoice_number || 'this bill'}?\n\nThe bank row goes back to unlinked, so you can link it to the right ${isBill ? 'bill' : 'invoice'}. If it had been booked on the Bank page as a bill payment, that entry is undone too.`
+      : `Delete this ${fmt(p.amount)} payment (${fmtDate(p.payment_date)}) and its journal entry?`;
+    if (!confirm(msg)) return;
+    const { removeInvoicePayment } = await import('../lib/db.js');
+    await run(p.id, () => removeInvoicePayment(p), linked ? 'Unlinked and removed' : 'Payment deleted');
+  }
+  async function saveEdit() {
+    const e = editing, p = e.p;
+    const { updateInvoicePayment, relinkInvoicePayment } = await import('../lib/db.js');
+    const others = totalPaid - Number(p.amount);
+    if (Number(e.amount) > Number(invoiceTotal) - others + 0.01) return setErr(`That's more than the ${isBill ? 'bill' : 'invoice'} still needs (${fmt(Number(invoiceTotal) - others)}).`);
+    if (links?.[p.id]) await run(p.id, () => relinkInvoicePayment(p, e.amount, invoice), 'Linked amount changed');
+    else await run(p.id, () => updateInvoicePayment(p, { amount: e.amount, payment_date: e.payment_date, method: e.method, reference: e.reference }, [invoice]), 'Payment updated');
+  }
+
+  return (
+    <div className="pay-history">
+      <h4>Payments</h4>
+      {payments.map(p => {
+        const l = links?.[p.id];
+        const ed = editing?.p.id === p.id;
+        return (
+          <div key={p.id} style={{ borderBottom: '1px solid var(--border)', padding: '6px 0' }}>
+            <div className="pay-row" style={{ border: 0, padding: 0, alignItems: 'center', gap: 8 }}>
+              <span style={{ flex: 1, minWidth: 0 }}>
+                {fmtDate(p.payment_date)} · {p.method}{p.reference ? ` · ${p.reference}` : ''}
+                {l && <span title={l.txn?.description || ''} style={{ marginLeft: 6, fontSize: 11, color: '#5ca0ff' }}>🔗 bank {l.txn ? `· ${String(l.txn.description || '').slice(0, 38)}${String(l.txn.description || '').length > 38 ? '…' : ''}` : ''}</span>}
+              </span>
+              <span style={{ fontFamily: 'var(--mono)', color: 'var(--green)' }}>{fmt(p.amount)}</span>
+              {links && !ed && (
+                <>
+                  <button type="button" className="btn btn-ghost btn-sm" aria-label="Edit payment" title={l ? 'Change how much of the bank payment goes to this' : 'Edit this payment'} disabled={!!busy}
+                    onClick={() => { setErr(''); setEditing({ p, amount: String(p.amount), payment_date: p.payment_date, method: p.method || 'Other', reference: p.reference || '' }); }}>✏️</button>
+                  <button type="button" className="btn btn-ghost btn-sm" aria-label={l ? 'Unlink payment' : 'Delete payment'} title={l ? 'Unlink from the bank row and remove' : 'Delete this payment'} disabled={!!busy}
+                    onClick={() => remove(p)} style={{ color: 'var(--red)' }}>{busy === p.id ? '…' : l ? 'Unlink' : '🗑'}</button>
+                </>
+              )}
+            </div>
+            {ed && (
+              <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center', marginTop: 6 }}>
+                <input aria-label="Payment amount" type="number" step="0.01" value={editing.amount} onChange={e => setEditing(x => ({ ...x, amount: e.target.value }))} style={{ width: 120 }} />
+                {!l && <>
+                  <input aria-label="Payment date" type="date" value={editing.payment_date} onChange={e => setEditing(x => ({ ...x, payment_date: e.target.value }))} style={{ width: 150 }} />
+                  <select aria-label="Payment method" value={editing.method} onChange={e => setEditing(x => ({ ...x, method: e.target.value }))} style={{ width: 110 }}>{PAY_MODES.map(m => <option key={m} value={m}>{m}</option>)}</select>
+                  <input aria-label="Payment reference" value={editing.reference} placeholder="Reference" onChange={e => setEditing(x => ({ ...x, reference: e.target.value }))} style={{ width: 130 }} />
+                </>}
+                {l && <span className="hint">of the bank payment ({fmt(l.txn?.amount)}) goes to this {isBill ? 'bill' : 'invoice'}</span>}
+                <button type="button" className="btn btn-primary btn-sm" disabled={!!busy} onClick={saveEdit}>{busy === p.id ? 'Saving…' : 'Save'}</button>
+                <button type="button" className="btn btn-ghost btn-sm" onClick={() => setEditing(null)}>Cancel</button>
+              </div>
+            )}
+          </div>
+        );
+      })}
+      <div className="pay-row" style={{ fontWeight: 600 }}>
+        <span>Balance Due</span>
+        <span style={{ fontFamily: 'var(--mono)', color: 'var(--amber)' }}>{fmt(invoiceTotal - totalPaid)}</span>
+      </div>
+      {err && <p className="err-msg" style={{ marginTop: 6 }}>{err}</p>}
+    </div>
   );
 }
