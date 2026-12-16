@@ -12,6 +12,7 @@ import { ChartOfAccountsView, JournalView, GeneralLedgerView, TrialBalanceView, 
 import { AnalysisView } from './views/Analysis.jsx';
 import { JournalHealthView } from './views/JournalHealth.jsx';
 import { PartnersView } from './views/Partners.jsx';
+import { LogoPicker } from './components/LogoPicker.jsx';
 import { BankStatementView } from './views/BankStatement.jsx';
 import { CreditNotesView } from './views/CreditNotes.jsx';
 import { DebitNotesView } from './views/DebitNotes.jsx';
@@ -209,7 +210,7 @@ function BizModal({ biz, onClose, onSave }) {
       </div>
       <div className="form-row cols-2">
         <FG label="Email"><input value={f.email} onChange={e => setF(x => ({ ...x, email: e.target.value }))} /></FG>
-        <FG label="Logo URL"><input value={f.logo_url} onChange={e => setF(x => ({ ...x, logo_url: e.target.value }))} placeholder="https://…" /></FG>
+        <FG label="Logo"><LogoPicker value={f.logo_url} onChange={v => setF(x => ({ ...x, logo_url: v }))} /></FG>
       </div>
       <FG label="Address"><textarea value={f.address} onChange={e => setF(x => ({ ...x, address: e.target.value }))} /></FG>
       {bizErr && <p className="err-msg" style={{ marginTop: 6 }}>{bizErr}</p>}
@@ -262,6 +263,8 @@ function scopeToBusiness(data, home) {
 // ─── BUSINESS PROFILE ─────────────────────────────────────────────────────────
 function BusinessProfileView({ home, hiddenCount, reload }) {
   const [modal, setModal] = useState(false);
+  const [logoBroken, setLogoBroken] = useState(false);
+  useEffect(() => { setLogoBroken(false); }, [home?.logo_url]);
   async function handleSave(data, id) { await saveBusiness(data, id); reload(); }
   const row = (label, value, warn) => (
     <div style={{ display: 'flex', justifyContent: 'space-between', gap: 12, padding: '9px 0', borderBottom: '1px solid var(--border)' }}>
@@ -283,10 +286,11 @@ function BusinessProfileView({ home, hiddenCount, reload }) {
   return (
     <div className="card" style={{ maxWidth: 640 }}>
       <div style={{ display: 'flex', alignItems: 'center', gap: 14, marginBottom: 10 }}>
-        {home.logo_url && <img src={home.logo_url} alt="" style={{ width: 48, height: 48, objectFit: 'contain', borderRadius: 8, background: '#fff' }} />}
+        {home.logo_url && !logoBroken && <img src={home.logo_url} alt="" onError={() => setLogoBroken(true)} style={{ width: 48, height: 48, objectFit: 'contain', borderRadius: 8, background: '#fff' }} />}
         <div style={{ flex: 1 }}>
           <div style={{ fontFamily: 'var(--display, inherit)', fontSize: 20, fontWeight: 700 }}>{home.name}</div>
           <div className="hint">These details print on every invoice, proforma and challan.</div>
+          {logoBroken && <div className="hint" style={{ color: 'var(--amber)' }}>⚠ The saved logo link doesn't open as a picture, so it won't print. Edit details → Upload logo.</div>}
         </div>
         <button className="btn btn-primary" onClick={() => setModal(true)}>⚙ Edit details</button>
       </div>
