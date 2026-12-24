@@ -3,6 +3,7 @@ import { useBrandLinks, BrandLinksModal, unlinkedBrandCount } from '../component
 import { fmt, fmtDate, today, PAY_MODES, INDIAN_STATES, STATE_CODES, EXPENSE_CATEGORIES, B2CL_THRESHOLD, effectiveGstin, isGSTINValid, invoiceDue, isOverdue, getFY, fyRange } from '../lib/constants.js';
 import { saveParty, deleteParty, saveExpenseWithJournal, deleteExpense, savePayment, saveBankAccount, saveBankTxnWithJournal, deleteBankTxn, deletePayment, updateInvoiceStatus, saveInvoice, uploadExpenseAttachment, getExpenseAttachmentUrl } from '../lib/db.js';
 import { Badge, ModalShell, FG, EmptyState, StatCard, PillTabs, toast } from '../components/ui.jsx';
+import { parsePortalText, GST_SEARCH_URL } from '../lib/gstPortal.js';
 import { tallyExpense, tallyPayment, tallySummary, findDuplicateExpense } from '../lib/tally.js';
 
 // Shared pill shown in the Journal column once a Tally check has run.
@@ -146,6 +147,27 @@ function PartyModal({ onClose, onSave, businesses, parties = [], editData, activ
       return next;
     });
   }
+  const [portalNote, setPortalNote] = useState(null); // { text, warn }
+
+  function openPortal() {
+    if (f.gstin) navigator.clipboard?.writeText(f.gstin).catch(() => {});
+    window.open(GST_SEARCH_URL, '_blank', 'noopener');
+  }
+  // Fills only the empty fields, so nothing typed by hand gets overwritten.
+  function fillFromPortal(text) {
+    const r = parsePortalText(text);
+    const name = r.tradeName || r.legalName || '';
+    if (!name && !r.address) return setPortalNote({ text: "Couldn't read a name or address. Copy the whole result section on the portal and paste again.", warn: true });
+    if (f.gstin && r.gstin && f.gstin !== r.gstin) return setPortalNote({ text: `That result is for ${r.gstin}, not ${f.gstin}. Nothing was filled.`, warn: true });
+    const got = { gstin: r.gstin, name, address: r.address || '', state: r.state, pan: r.gstin.slice(2, 12) };
+    const keys = Object.keys(got).filter(k => got[k] && !f[k].trim());
+    setF(x => ({ ...x, ...Object.fromEntries(keys.map(k => [k, got[k]])) }));
+    const inactive = r.status && !/^active\b/i.test(r.status);
+    const bits = [keys.length ? `Filled: ${keys.join(', ')}.` : 'Nothing to fill, those fields already have values.'];
+    if (r.legalName && r.legalName !== name) bits.push(`Legal name: ${r.legalName}.`);
+    if (inactive) bits.push(`⚠ GSTIN status on the portal: ${r.status}.`);
+    setPortalNote({ text: bits.join(' '), warn: inactive });
+  }
   const gstinBad = f.gstin.trim().length > 0 && !isGSTINValid(f.gstin);
   const gstinState = f.gstin.length >= 2 ? STATE_BY_CODE[f.gstin.slice(0, 2)] : null;
   const stateMismatch = gstinState && f.state && gstinState !== f.state;
@@ -188,6 +210,12 @@ function PartyModal({ onClose, onSave, businesses, parties = [], editData, activ
         <FG label="PAN"><input value={f.pan} onChange={e => setF(x => ({ ...x, pan: e.target.value.toUpperCase() }))} placeholder="ABCDE1234F" /></FG>
         <FG label="State (Place of Supply)"><select value={f.state} onChange={e => setF(x => ({ ...x, state: e.target.value }))}><option value="">Select…</option>{INDIAN_STATES.map(s => <option key={s} value={s}>{s}</option>)}</select></FG>
       </div>
+      <div style={{ display: 'flex', gap: 8, marginBottom: 8, alignItems: 'flex-start' }}>
+        <button type="button" className="btn btn-ghost btn-sm" onClick={openPortal} title="Copies the GSTIN and opens Search Taxpayer on gst.gov.in">Look up on GST portal ↗</button>
+        <textarea rows={2} style={{ flex: 1, minHeight: 0 }} value="" placeholder="Then copy the portal's result and paste it here"
+          onChange={e => fillFromPortal(e.target.value)} />
+      </div>
+      {portalNote && <div style={{ fontSize: 11, color: portalNote.warn ? 'var(--amber)' : 'var(--green)', marginBottom: 8 }}>{portalNote.text}</div>}
       {dupGSTIN && <div style={{ fontSize: 11, color: 'var(--amber)', marginTop: -6, marginBottom: 8 }}>⚠ This GSTIN is already on "{dupGSTIN.name}" — likely the same party.</div>}
       {gstinBad && f.gstin.length >= 15 && <div style={{ fontSize: 11, color: 'var(--red)', marginTop: -6, marginBottom: 8 }}>⚠ GSTIN fails the checksum — check for a typo. A wrong GSTIN blocks the buyer's input credit.</div>}
       {stateMismatch && <div style={{ fontSize: 11, color: 'var(--amber)', marginTop: -6, marginBottom: 8 }}>⚠ GSTIN is registered in {gstinState}, but State is set to {f.state}. Place of supply decides CGST/SGST vs IGST.</div>}
