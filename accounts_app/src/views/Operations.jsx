@@ -37,12 +37,21 @@ export function PartiesView({ parties, businesses, activeBiz, reload, invoices =
   const toLink = unlinkedBrandCount(links, parties);
   const brandName = id => links?.ok ? links.brands.find(b => b.id === id)?.name : null;
 
-  const filtered = parties.filter(p => {
-    const biz = activeBiz ? p.business_id === activeBiz : true;
-    const t = typeFilter ? p.type === typeFilter : true;
-    const q = search.toLowerCase();
-    return biz && t && (!q || p.name.toLowerCase().includes(q) || (p.gstin || '').toLowerCase().includes(q));
-  });
+  // Business + search first, so each tab's count matches what clicking it shows.
+  const q = search.toLowerCase();
+  const matching = parties.filter(p => (activeBiz ? p.business_id === activeBiz : true)
+    && (!q || p.name.toLowerCase().includes(q) || (p.gstin || '').toLowerCase().includes(q)));
+  const filtered = typeFilter ? matching.filter(p => p.type === typeFilter) : matching;
+  const countOf = type => matching.filter(p => p.type === type).length;
+  const tabs = [
+    { id: '', label: `All (${matching.length})` },
+    { id: 'client', label: `Customers (${countOf('client')})` },
+    { id: 'vendor', label: `Vendors (${countOf('vendor')})` },
+    { id: 'employee', label: `Employees (${countOf('employee')})` },
+  ];
+  const showTax = typeFilter !== 'employee'; // staff have no GSTIN / place of supply
+  const dueLabel = { client: 'Receivable', vendor: 'Payable' }[typeFilter] || 'Outstanding';
+  const cols = 5 + (showTax ? 2 : 0) + (businesses.length > 1 ? 1 : 0);
 
   async function save(data, id) { await saveParty(data, id); toast(`${data.name} saved`, 'success'); reload(); }
   async function del(p) {
@@ -68,9 +77,7 @@ export function PartiesView({ parties, businesses, activeBiz, reload, invoices =
     <>
       <div className="filter-bar">
         <input placeholder="Search name, GSTIN…" value={search} onChange={e => setSearch(e.target.value)} />
-        <select value={typeFilter} onChange={e => setTypeFilter(e.target.value)}>
-          <option value="">All Types</option><option value="client">Clients</option><option value="vendor">Vendors</option><option value="employee">Employees</option>
-        </select>
+        <PillTabs tabs={tabs} active={typeFilter} onChange={setTypeFilter} />
         {toLink != null && (
           <button className="btn btn-ghost" onClick={() => setShowLinks(true)} title="Which client party each operations brand is billed as">
             🔗 Brand links{toLink > 0 && <span className="tag" style={{ marginLeft: 6, color: 'var(--amber)' }}>{toLink} to link</span>}
@@ -80,7 +87,7 @@ export function PartiesView({ parties, businesses, activeBiz, reload, invoices =
       </div>
       <div className="table-wrap">
         <table>
-          <thead><tr><th>Name</th><th>Type</th><th>Phone</th><th>State</th><th>GSTIN</th>{businesses.length > 1 && <th>Business</th>}<th className="r">Outstanding</th><th>Actions</th></tr></thead>
+          <thead><tr><th>Name</th><th>Type</th><th>Phone</th>{showTax && <><th>State</th><th>GSTIN</th></>}{businesses.length > 1 && <th>Business</th>}<th className="r">{dueLabel}</th><th>Actions</th></tr></thead>
           <tbody>
             {filtered.map(p => (
               <tr key={p.id}>
@@ -88,8 +95,10 @@ export function PartiesView({ parties, businesses, activeBiz, reload, invoices =
                 <td><Badge status={p.type} />{p.brand_id && <span className="tag" style={{ marginLeft: 5, cursor: 'pointer' }} onClick={() => setShowLinks(true)} title="Linked to this brand in the operations app: billing details stay in sync">🔗 {brandName(p.brand_id) || 'brand'}</span>}
                   {p.employee_id && <span className="tag" style={{ marginLeft: 5 }} title="Synced with a team member in the operations app">🔗 team</span>}</td>
                 <td className="mono" style={{ fontSize: 11 }}>{p.phone || '—'}</td>
-                <td style={{ fontSize: 11, color: 'var(--text2)' }}>{p.state || '—'}</td>
-                <td className="mono" style={{ fontSize: 10, color: p.gstin && !isGSTINValid(p.gstin) ? 'var(--red)' : 'var(--text3)' }} title={p.gstin && !isGSTINValid(p.gstin) ? 'GSTIN failed the format/checksum test' : undefined}>{p.gstin || '—'}{p.gstin && !isGSTINValid(p.gstin) ? ' ⚠' : ''}</td>
+                {showTax && <>
+                  <td style={{ fontSize: 11, color: 'var(--text2)' }}>{p.state || '—'}</td>
+                  <td className="mono" style={{ fontSize: 10, color: p.gstin && !isGSTINValid(p.gstin) ? 'var(--red)' : 'var(--text3)' }} title={p.gstin && !isGSTINValid(p.gstin) ? 'GSTIN failed the format/checksum test' : undefined}>{p.gstin || '—'}{p.gstin && !isGSTINValid(p.gstin) ? ' ⚠' : ''}</td>
+                </>}
                 {businesses.length > 1 && <td style={{ fontSize: 11, color: 'var(--text3)' }}>{businesses.find(b => b.id === p.business_id)?.name || '—'}</td>}
                 <td className="r mono" style={{ fontSize: 11.5, color: balByParty[p.id] > 0.01 ? (p.type === 'vendor' ? 'var(--red)' : 'var(--amber)') : 'var(--text3)' }}>{balByParty[p.id] > 0.01 ? fmt(balByParty[p.id]) : '—'}</td>
                 <td>
@@ -100,7 +109,7 @@ export function PartiesView({ parties, businesses, activeBiz, reload, invoices =
                 </td>
               </tr>
             ))}
-            {filtered.length === 0 && <tr><td colSpan={8}><EmptyState icon="👥" message="No parties found" sub={search || typeFilter ? 'Try clearing the search' : 'Add your clients and suppliers — set their State so GST splits correctly'} /></td></tr>}
+            {filtered.length === 0 && <tr><td colSpan={cols}><EmptyState icon="👥" message="No parties found" sub={search || typeFilter ? 'Try clearing the search' : 'Add your clients and suppliers — set their State so GST splits correctly'} /></td></tr>}
           </tbody>
         </table>
       </div>
