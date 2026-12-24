@@ -126,6 +126,32 @@ export async function readBillFile(file, { ourGstin = '', onStep = () => {} } = 
   return { text, how, result: readBill(text, { ourGstin }) };
 }
 
+// Phone photos are several MB each; scale them down (still readable) to save storage.
+async function compactPhoto(file) {
+  if (!/^image\//.test(file.type) || file.size < 600 * 1024) return file;
+  try {
+    const img = await createImageBitmap(file);
+    const scale = Math.min(1, 2000 / Math.max(img.width, img.height));
+    const c = document.createElement('canvas');
+    c.width = Math.round(img.width * scale); c.height = Math.round(img.height * scale);
+    const g = c.getContext('2d'); g.fillStyle = '#fff'; g.fillRect(0, 0, c.width, c.height); g.drawImage(img, 0, 0, c.width, c.height);
+    const blob = await new Promise(r => c.toBlob(r, 'image/jpeg', 0.85));
+    if (!blob || blob.size >= file.size) return file;
+    return new File([blob], file.name.replace(/\.\w+$/, '') + '.jpg', { type: 'image/jpeg' });
+  } catch (_) { return file; }   // a format the browser can't draw: keep the original
+}
+
+// Add or replace the file on a bill that's already saved. Only the attachment changes.
+export async function attachToSavedBill(bill, picked) {
+  const path = await uploadBillFile(await compactPhoto(picked), bill.business_id);
+  const { data, error } = await supabase.from('invoices').update({ attachment_path: path }).eq('id', bill.id).select('id');
+  if (error || !data?.length) {
+    await supabase.storage.from('expense-attachments').remove([path]);
+    throw error || new Error('That bill no longer exists. Refresh the page.');
+  }
+  if (bill.attachment_path) await supabase.storage.from('expense-attachments').remove([bill.attachment_path]);
+}
+
 // Attach the bill file: same private storage as expense receipts, under bills/.
 export async function uploadBillFile(file, businessId) {
   const safe = file.name.replace(/[^a-zA-Z0-9._-]/g, '_');

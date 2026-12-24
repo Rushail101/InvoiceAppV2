@@ -2,7 +2,7 @@ import { useState, useEffect, useRef } from 'react';
 import { fmt, fmtDate, today, GST_RATES, PAY_MODES, INDIAN_STATES, gstType, calcLineTax, nextInvNum, getFY, getFYForDate, garmentGSTRate, isGSTINValid, guessHSN, isHSNValid, MIN_HSN_DIGITS, needsEwayBill, ewayBillThreshold, invoiceDue, isOverdue } from '../lib/constants.js';
 import { saveInvoice, getInvoiceItems, updateInvoiceStatus, updateInvoice, deleteInvoice, cancelInvoice, savePaymentWithJournal, saveCreditNote, supabase } from '../lib/db.js';
 import { BillReaderPanel } from '../components/BillReaderPanel.jsx';
-import { billFileUrl } from '../lib/billFile.js';
+import { billFileUrl, attachToSavedBill } from '../lib/billFile.js';
 
 // Open a private file in a new tab: the tab opens first (so pop-up blockers allow it), then gets the short-lived link.
 async function openFile(path) {
@@ -673,6 +673,7 @@ export function InvoicesView({ invoices, businesses, parties, activeBiz, reload,
   const [showPF, setShowPF] = useState(false);
   const [editData, setEditData] = useState(null);
   const [payInv, setPayInv] = useState(null);
+  const [uploadingId, setUploadingId] = useState(null);   // purchase bill whose file is uploading
 
   // Instructions handed over from the dashboard ("+ New Invoice", "View overdue"…), applied once.
   useEffect(() => {
@@ -939,6 +940,15 @@ export function InvoicesView({ invoices, businesses, parties, activeBiz, reload,
 
   const docWord = purchaseMode ? 'purchase bills' : isProforma ? 'proformas' : 'invoices';
 
+  async function attach(inv, file) {
+    if (!file) return;
+    if (inv.attachment_path && !confirm(`Replace the file already on bill ${inv.invoice_number}?`)) return;
+    setUploadingId(inv.id);
+    try { await attachToSavedBill(inv, file); toast(`Bill added to ${inv.invoice_number}`, 'success'); await reload(); }
+    catch (e) { toast(`Couldn't upload: ${e.message || e}`, 'error'); }
+    setUploadingId(null);
+  }
+
   // Render a table of invoices for a given list
   function renderTable(list) {
     if (!list.length) return <EmptyState icon="📄" message={`No ${docWord} match`} sub={search || sf ? 'Try clearing the search or status filter' : undefined} />;
@@ -981,6 +991,11 @@ export function InvoicesView({ invoices, businesses, parties, activeBiz, reload,
                     <div className="row-actions">
                       {inv.status === 'proforma' && <button className="btn btn-warning btn-sm" title="Manually assign invoice number now" onClick={() => convertProforma(inv)}>→ Invoice</button>}
                       {purchaseMode && inv.attachment_path && <button className="btn btn-ghost btn-sm" title="Open the supplier's bill" aria-label="Open attached bill" onClick={() => openFile(inv.attachment_path)}>📎</button>}
+                      {purchaseMode && <label className="btn btn-ghost btn-sm" title={inv.attachment_path ? 'Replace the attached bill' : 'Add a photo or PDF of the bill'} style={{ cursor: 'pointer' }}>
+                        {uploadingId === inv.id ? 'Uploading…' : inv.attachment_path ? 'Replace' : '📷 Add bill'}
+                        <input type="file" accept="application/pdf,image/*" style={{ display: 'none' }} disabled={!!uploadingId}
+                          onChange={e => { attach(inv, e.target.files?.[0]); e.target.value = ''; }} />
+                      </label>}
                       {!['paid', 'cancelled'].includes(inv.status) && bal > 0.01 && <button className="btn btn-ghost btn-sm" title={purchaseMode ? 'Record a payment to the supplier' : 'Record a payment received'} onClick={() => setPayInv(inv)}>💰 {isProforma ? 'Advance' : 'Pay'}</button>}
                       {!(!['paid', 'cancelled'].includes(inv.status) && bal > 0.01) && (paysByInv[inv.id] || []).length > 0 && <button className="btn btn-ghost btn-sm" title="See, change or unlink the payments on this one" onClick={() => setPayInv(inv)}>💰 Payments</button>}
                       <button className="btn btn-ghost btn-sm" onClick={() => dlPDF(inv)} title="Download / print PDF">PDF</button>
